@@ -682,6 +682,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         match HotkeyHook::start(make_hotkey_trigger()) {
             Ok(hook) => {
                 *hotkey_slot.lock().unwrap() = Some(hook);
+                // If upgrading from v0.1.0 with the legacy RustManager IFEO override still active
+                // and running elevated, automatically remove it so Start Menu / Search immediately
+                // opens real Windows Task Manager while Ctrl+Shift+Esc uses the live hook.
+                if integration::is_elevated()
+                    && matches!(integration::get_ifeo_status(), IfeoStatus::RustManager(_))
+                {
+                    let mut guard = cfg.lock().unwrap();
+                    let _ = integration::disable_ifeo_override(&mut guard);
+                }
             }
             Err(msg) => {
                 ui.set_settings_status_error(true);
