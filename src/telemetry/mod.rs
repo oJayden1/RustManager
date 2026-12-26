@@ -22,7 +22,7 @@ pub enum WorkerCommand {
     SetInterval(Duration),
     SetProcessFilter {
         query: String,
-        sort_col: ProcessSortColumn,
+        sort_col: Option<ProcessSortColumn>,
         sort_desc: bool,
         group_apps: bool,
     },
@@ -90,7 +90,7 @@ impl TelemetryWorker {
 
                 let mut cached_procs: Vec<ProcessEntry> = Vec::new();
                 let mut filter_query = String::new();
-                let mut sort_col = ProcessSortColumn::Cpu;
+                let mut sort_col: Option<ProcessSortColumn> = Some(ProcessSortColumn::Cpu);
                 let mut sort_desc = true;
                 let mut group_apps = initial_group_apps;
                 let mut last_summary = StatusBarSummary::default();

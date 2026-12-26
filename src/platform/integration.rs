@@ -338,6 +338,7 @@ pub fn get_ifeo_status() -> IfeoStatus {
     }
 }
 
+#[allow(dead_code)]
 pub fn enable_ifeo_override(cfg: &mut Config) -> Result<PathBuf, String> {
     if !is_elevated() {
         return Err("Administrator rights required to replace Windows Task Manager.".into());

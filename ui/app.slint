@@ -10,7 +10,7 @@ export { Theme, ProcessRowData, PerfData, StartupRowData, ServiceRowData }
 
 export component AppWindow inherits Window {
     in property <string> app-name: "RustManager";
-    in property <string> app-version: "0.1.0";
+    in property <string> app-version: "0.2.0";
     in-out property <int> active-tab: 0;
     in property <bool> is-elevated: false;
     in-out property <bool> nav-collapsed: false;
@@ -57,14 +57,17 @@ export component AppWindow inherits Window {
     in-out property <string> service-status: "";
     in-out property <bool> service-status-error: false;
 
-    // Milestone 4 Integration state
+    // Windows System Integration state
+    in-out property <bool> start-minimized: false;
+    in-out property <bool> ctrl-shift-esc-hook: true;
+    in property <bool> hotkey-active: false;
     in-out property <bool> run-as-admin: false;
     in-out property <bool> startup-task-enabled: false;
     in-out property <bool> startup-task-elevated: true;
     in property <string> protected-path-text: "C:\\Program Files\\RustManager\\RustManager.exe";
     in property <bool> installed-in-pf: false;
     in property <string> ifeo-status-label: "Windows Default";
-    in property <bool> ifeo-is-rustmanager: false;
+    in property <bool> ifeo-is-active: false;
     in property <string> manual-revert-cmd: "";
     in-out property <string> settings-status: "";
     in-out property <bool> settings-status-error: false;
@@ -80,7 +83,7 @@ export component AppWindow inherits Window {
     callback refresh-changed(int);
 
     callback process-search-changed(string);
-    callback process-sort-changed(int, bool);
+    callback process-sort-changed(int, int);
     callback process-group-changed(bool);
     callback process-end-task(int);
     callback process-end-tree(int);
@@ -91,21 +94,28 @@ export component AppWindow inherits Window {
     callback process-run-task(string, bool);
     callback force-refresh();
 
+    callback perf-chart-resized(float, float);
+
+    callback startup-search-changed(string);
+    callback startup-state-filter-changed(int);
+    callback startup-sort-changed(int, int);
     callback startup-refresh();
     callback startup-toggle(int, bool);
     callback startup-open-location(string);
 
     callback services-search-changed(string);
     callback services-state-filter-changed(int);
+    callback services-sort-changed(int, int);
     callback services-refresh();
     callback service-action(string, int);
 
+    callback toggle-start-minimized(bool);
+    callback toggle-ctrl-shift-esc-hook(bool);
     callback toggle-run-as-admin(bool);
     callback toggle-startup-task(bool);
     callback set-startup-privilege(bool);
     callback install-program-files();
     callback create-desktop-shortcut();
-    callback replace-taskmgr();
     callback restore-taskmgr();
     callback copy-revert-cmd();
 
@@ -127,6 +137,9 @@ export component AppWindow inherits Window {
                 if root.active-tab == 0 {
                     proc-page.focus-search();
                     return accept;
+                } else if root.active-tab == 2 {
+                    startup-page.focus-search();
+                    return accept;
                 } else if root.active-tab == 3 {
                     svc-page.focus-search();
                     return accept;
@@ -134,6 +147,10 @@ export component AppWindow inherits Window {
             } else if ev.text == Key.Escape {
                 if root.active-tab == 0 {
                     proc-page.clear-search-and-dismiss();
+                    root-focus.focus();
+                    return accept;
+                } else if root.active-tab == 2 {
+                    startup-page.clear-search();
                     root-focus.focus();
                     return accept;
                 } else if root.active-tab == 3 {
@@ -270,7 +287,7 @@ export component AppWindow inherits Window {
                                         status-message: root.process-status;
                                         status-is-error: root.process-status-error;
                                         search-changed(q) => { root.process-search-changed(q); }
-                                        sort-changed(col, desc) => { root.process-sort-changed(col, desc); }
+                                        sort-changed(col, dir) => { root.process-sort-changed(col, dir); }
                                         group-toggle(g) => { root.process-group-changed(g); }
                                         end-task(pid) => { root.process-end-task(pid); }
                                         end-task-tree(pid) => { root.process-end-tree(pid); }
@@ -286,15 +303,20 @@ export component AppWindow inherits Window {
                                         width: 100%;
                                         height: 100%;
                                         data: root.perf-data;
+                                        chart-resized(w, h) => { root.perf-chart-resized(w, h); }
                                     }
 
-                                    if root.active-tab == 2 : StartupPage {
+                                    startup-page := StartupPage {
                                         width: 100%;
                                         height: 100%;
+                                        visible: root.active-tab == 2;
                                         rows: root.startup-rows;
                                         total-count: root.startup-total-count;
                                         status-message: root.startup-status;
                                         status-is-error: root.startup-status-error;
+                                        search-changed(q) => { root.startup-search-changed(q); }
+                                        state-filter-changed(f) => { root.startup-state-filter-changed(f); }
+                                        sort-changed(col, dir) => { root.startup-sort-changed(col, dir); }
                                         refresh-clicked => { root.startup-refresh(); }
                                         toggle-entry(idx, enabled) => { root.startup-toggle(idx, enabled); }
                                         open-location(path) => { root.startup-open-location(path); }
@@ -310,6 +332,7 @@ export component AppWindow inherits Window {
                                         status-is-error: root.service-status-error;
                                         search-changed(q) => { root.services-search-changed(q); }
                                         state-filter-changed(f) => { root.services-state-filter-changed(f); }
+                                        sort-changed(col, dir) => { root.services-sort-changed(col, dir); }
                                         refresh-clicked => { root.services-refresh(); }
                                         service-action(name, action) => { root.service-action(name, action); }
                                     }
@@ -331,13 +354,16 @@ export component AppWindow inherits Window {
                                         system-accent-hex: root.system-accent-hex;
                                         windows-build: root.windows-build;
                                         is-elevated: root.is-elevated;
+                                        start-minimized <=> root.start-minimized;
+                                        ctrl-shift-esc-hook <=> root.ctrl-shift-esc-hook;
+                                        hotkey-active: root.hotkey-active;
                                         run-as-admin <=> root.run-as-admin;
                                         startup-task-enabled <=> root.startup-task-enabled;
                                         startup-task-elevated <=> root.startup-task-elevated;
                                         protected-path-text: root.protected-path-text;
                                         installed-in-pf: root.installed-in-pf;
                                         ifeo-status-label: root.ifeo-status-label;
-                                        ifeo-is-rustmanager: root.ifeo-is-rustmanager;
+                                        ifeo-is-active: root.ifeo-is-active;
                                         manual-revert-cmd: root.manual-revert-cmd;
                                         status-message: root.settings-status;
                                         status-is-error: root.settings-status-error;
@@ -348,12 +374,13 @@ export component AppWindow inherits Window {
                                         preset-selected(idx) => { root.preset-selected(idx); }
                                         custom-color-changed(h, s, l) => { root.custom-color-changed(h, s, l); }
                                         refresh-changed(ms) => { root.refresh-changed(ms); }
+                                        toggle-start-minimized(v) => { root.toggle-start-minimized(v); }
+                                        toggle-ctrl-shift-esc-hook(v) => { root.toggle-ctrl-shift-esc-hook(v); }
                                         toggle-run-as-admin(v) => { root.toggle-run-as-admin(v); }
                                         toggle-startup-task(v) => { root.toggle-startup-task(v); }
                                         set-startup-privilege(v) => { root.set-startup-privilege(v); }
                                         install-program-files() => { root.install-program-files(); }
                                         create-desktop-shortcut() => { root.create-desktop-shortcut(); }
-                                        replace-taskmgr() => { root.replace-taskmgr(); }
                                         restore-taskmgr() => { root.restore-taskmgr(); }
                                         copy-revert-cmd() => { root.copy-revert-cmd(); }
                                     }

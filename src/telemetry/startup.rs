@@ -44,6 +44,119 @@ pub struct StartupEntry {
     pub requires_admin: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupSortColumn {
+    Name,
+    Publisher,
+    Source,
+    Command,
+    Enabled,
+}
+
+impl StartupSortColumn {
+    pub fn from_index(idx: i32) -> Option<Self> {
+        match idx {
+            0 => Some(StartupSortColumn::Name),
+            1 => Some(StartupSortColumn::Publisher),
+            2 => Some(StartupSortColumn::Source),
+            3 => Some(StartupSortColumn::Command),
+            4 => Some(StartupSortColumn::Enabled),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StartupFilter {
+    #[default]
+    All,
+    Enabled,
+    Disabled,
+}
+
+impl StartupFilter {
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => StartupFilter::Enabled,
+            2 => StartupFilter::Disabled,
+            _ => StartupFilter::All,
+        }
+    }
+}
+
+/// Filters and sorts startup entries while returning each item's original stable index in `rows`
+/// so toggling an entry after sorting/filtering always targets the exact intended item.
+pub fn filter_and_sort_startup(
+    rows: &[StartupEntry],
+    query: &str,
+    state_filter: StartupFilter,
+    sort_col: Option<StartupSortColumn>,
+    sort_desc: bool,
+) -> Vec<(usize, StartupEntry)> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut out: Vec<(usize, StartupEntry)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            let state_ok = match state_filter {
+                StartupFilter::All => true,
+                StartupFilter::Enabled => e.enabled,
+                StartupFilter::Disabled => !e.enabled,
+            };
+            if !state_ok {
+                return false;
+            }
+            if q.is_empty() {
+                true
+            } else {
+                e.name.to_ascii_lowercase().contains(&q)
+                    || e.publisher.to_ascii_lowercase().contains(&q)
+                    || e.source_label.to_ascii_lowercase().contains(&q)
+                    || e.command.to_ascii_lowercase().contains(&q)
+            }
+        })
+        .map(|(idx, e)| (idx, e.clone()))
+        .collect();
+
+    out.sort_by(|(_, a), (_, b)| {
+        let name_cmp = || a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase());
+        let Some(col) = sort_col else {
+            return name_cmp();
+        };
+        let ord = match col {
+            StartupSortColumn::Name => name_cmp(),
+            StartupSortColumn::Publisher => a
+                .publisher
+                .to_ascii_lowercase()
+                .cmp(&b.publisher.to_ascii_lowercase())
+                .then_with(name_cmp),
+            StartupSortColumn::Source => a
+                .source_label
+                .to_ascii_lowercase()
+                .cmp(&b.source_label.to_ascii_lowercase())
+                .then_with(name_cmp),
+            StartupSortColumn::Command => a
+                .command
+                .to_ascii_lowercase()
+                .cmp(&b.command.to_ascii_lowercase())
+                .then_with(name_cmp),
+            StartupSortColumn::Enabled => a.enabled.cmp(&b.enabled).then_with(name_cmp),
+        };
+        if sort_desc {
+            // For Enabled, keep alphabetical tie-break A->Z even when sorting Enabled-first (Desc).
+            if col == StartupSortColumn::Enabled {
+                b.enabled.cmp(&a.enabled).then_with(name_cmp)
+            } else {
+                ord.reverse()
+            }
+        } else {
+            ord
+        }
+    });
+
+    out
+}
+
 /// Decodes Windows' `Explorer\StartupApproved` binary flag.
 /// Standard Windows 10/11 rule: even first byte (e.g. 0x02, 0x06) = Enabled;
 /// odd first byte (e.g. 0x03) = Disabled. Missing value defaults to Enabled.
@@ -442,5 +555,63 @@ mod tests {
         assert!(!decode_startup_approved(Some(&off)));
         let stored_ts = u64::from_le_bytes(off[4..12].try_into().unwrap());
         assert_eq!(stored_ts, 987654321);
+    }
+
+    #[test]
+    fn filters_sorts_and_preserves_original_startup_indices() {
+        let rows = vec![
+            StartupEntry {
+                name: "Discord".into(),
+                publisher: "Discord Inc.".into(),
+                command: r"C:\Discord\Update.exe".into(),
+                exe_path: r"C:\Discord\Update.exe".into(),
+                source_label: "Registry (HKCU)".into(),
+                scope: StartupScope::UserRegistry,
+                enabled: false,
+                requires_admin: false,
+            },
+            StartupEntry {
+                name: "Nearby Share".into(),
+                publisher: "Google".into(),
+                command: r"C:\Google\nearby.exe".into(),
+                exe_path: r"C:\Google\nearby.exe".into(),
+                source_label: "Registry (HKLM)".into(),
+                scope: StartupScope::MachineRegistry,
+                enabled: true,
+                requires_admin: true,
+            },
+            StartupEntry {
+                name: "AppAlpha".into(),
+                publisher: "Acme".into(),
+                command: r"C:\Acme\alpha.exe".into(),
+                exe_path: r"C:\Acme\alpha.exe".into(),
+                source_label: "Startup Folder".into(),
+                scope: StartupScope::UserFolder,
+                enabled: true,
+                requires_admin: false,
+            },
+        ];
+
+        // Enabled-first (Desc) puts Enabled items first in A->Z order and keeps original cache indices.
+        let enabled_first =
+            filter_and_sort_startup(&rows, "", StartupFilter::All, Some(StartupSortColumn::Enabled), true);
+        assert_eq!(enabled_first[0].1.name, "AppAlpha");
+        assert_eq!(enabled_first[0].0, 2);
+        assert_eq!(enabled_first[1].1.name, "Nearby Share");
+        assert_eq!(enabled_first[1].0, 1);
+        assert_eq!(enabled_first[2].1.name, "Discord");
+        assert_eq!(enabled_first[2].0, 0);
+
+        // Disabled filter + search
+        let disabled_only =
+            filter_and_sort_startup(&rows, "disc", StartupFilter::Disabled, None, false);
+        assert_eq!(disabled_only.len(), 1);
+        assert_eq!(disabled_only[0].0, 0);
+
+        // Source sort ascending
+        let by_source =
+            filter_and_sort_startup(&rows, "", StartupFilter::All, Some(StartupSortColumn::Source), false);
+        assert_eq!(by_source[0].1.source_label, "Registry (HKCU)");
+        assert_eq!(by_source[2].1.source_label, "Startup Folder");
     }
 }

@@ -177,7 +177,7 @@ pub fn group_by_app(rows: &[ProcessEntry]) -> Vec<ProcessEntry> {
 pub fn filter_and_sort(
     rows: &[ProcessEntry],
     query: &str,
-    sort_col: ProcessSortColumn,
+    sort_col: Option<ProcessSortColumn>,
     sort_desc: bool,
     group_apps: bool,
     max_rows: usize,
@@ -203,7 +203,14 @@ pub fn filter_and_sort(
         .collect();
 
     out.sort_by(|a, b| {
-        let ord = match sort_col {
+        let Some(col) = sort_col else {
+            return a
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.pid.cmp(&b.pid));
+        };
+        let ord = match col {
             ProcessSortColumn::Name => a
                 .name
                 .to_ascii_lowercase()
@@ -558,7 +565,7 @@ mod tests {
             sample(42, "explorer.exe", 2.0, 300, 1.0),
         ];
 
-        let grouped = filter_and_sort(&list, "", ProcessSortColumn::Memory, true, true, 10);
+        let grouped = filter_and_sort(&list, "", Some(ProcessSortColumn::Memory), true, true, 10);
         assert_eq!(grouped.len(), 3);
         let chrome = grouped.iter().find(|p| p.name == "chrome.exe").unwrap();
         assert_eq!(chrome.group_count, 2);
@@ -566,8 +573,14 @@ mod tests {
         assert!((chrome.cpu_pct - 12.0).abs() < 0.01);
         assert!((chrome.gpu_pct - 5.0).abs() < 0.01);
 
-        let by_gpu = filter_and_sort(&list, "", ProcessSortColumn::Gpu, true, false, 10);
+        let by_gpu = filter_and_sort(&list, "", Some(ProcessSortColumn::Gpu), true, false, 10);
         assert_eq!(by_gpu[0].pid, 11);
+
+        // Normal (unsorted / 3rd click reset) falls back to alphabetical Name A->Z.
+        let normal = filter_and_sort(&list, "", None, false, false, 10);
+        assert_eq!(normal[0].name, "chrome.exe");
+        assert_eq!(normal[2].name, "code.exe");
+        assert_eq!(normal[3].name, "explorer.exe");
     }
 
     #[test]

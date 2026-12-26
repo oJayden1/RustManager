@@ -1,10 +1,35 @@
 import { Theme } from "../theme.slint";
 
 export component Sparkline inherits Rectangle {
-    in property <string> line-path: "M 0 100 L 100 100";
-    in property <string> fill-path: "M 0 100 L 100 100 L 100 100 L 0 100 Z";
+    in property <string> line-path: "M 0 240 L 760 240";
+    in property <string> fill-path: "M 0 240 L 760 240 L 760 240 L 0 240 Z";
+    in property <float> chart-w: 760;
+    in property <float> chart-h: 240;
     in property <color> stroke-color: Theme.accent;
     in property <bool> show-grid: true;
+    in property <string> max-label: "100%";
+    in property <string> min-label: "0%";
+    in property <string> span-label: "60 seconds";
+
+    callback viewport-resized(float, float);
+
+    init => {
+        if self.width > 10px && self.height > 10px {
+            root.viewport-resized(self.width / 1px, self.height / 1px);
+        }
+    }
+
+    changed width => {
+        if self.width > 10px && self.height > 10px {
+            root.viewport-resized(self.width / 1px, self.height / 1px);
+        }
+    }
+
+    changed height => {
+        if self.width > 10px && self.height > 10px {
+            root.viewport-resized(self.width / 1px, self.height / 1px);
+        }
+    }
 
     border-radius: 6px;
     background: Theme.is-dark ? #00000024 : #00000006;
@@ -12,7 +37,7 @@ export component Sparkline inherits Rectangle {
     border-color: Theme.card-border;
     clip: true;
 
-    // Subtle Task-Manager-style horizontal grid lines (25%, 50%, 75%)
+    // Subtle Task-Manager-style horizontal gridlines (25%, 50%, 75%)
     if root.show-grid : Rectangle {
         x: 0px;
         y: parent.height * 0.25;
@@ -35,28 +60,97 @@ export component Sparkline inherits Rectangle {
         background: Theme.graph-grid;
     }
 
-    // Translucent area fill
+    // Subtle Task-Manager-style vertical gridlines (10-second intervals across 60s)
+    if root.show-grid : Rectangle {
+        x: parent.width * 0.1667;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: Theme.graph-grid;
+    }
+    if root.show-grid : Rectangle {
+        x: parent.width * 0.3333;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: Theme.graph-grid;
+    }
+    if root.show-grid : Rectangle {
+        x: parent.width * 0.50;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: Theme.graph-grid;
+    }
+    if root.show-grid : Rectangle {
+        x: parent.width * 0.6667;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: Theme.graph-grid;
+    }
+    if root.show-grid : Rectangle {
+        x: parent.width * 0.8333;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: Theme.graph-grid;
+    }
+
+    // Translucent area fill (exact viewport aspect ratio for 100% edge-to-edge fill)
     Path {
+        x: 0px;
+        y: 0px;
         width: 100%;
         height: 100%;
         viewbox-x: 0;
         viewbox-y: 0;
-        viewbox-width: 100;
-        viewbox-height: 100;
+        viewbox-width: max(10, root.chart-w);
+        viewbox-height: max(10, root.chart-h);
         commands: root.fill-path;
         fill: root.stroke-color.with-alpha(0.18);
     }
 
     // Crisp live line stroke
     Path {
+        x: 0px;
+        y: 0px;
         width: 100%;
         height: 100%;
         viewbox-x: 0;
         viewbox-y: 0;
-        viewbox-width: 100;
-        viewbox-height: 100;
+        viewbox-width: max(10, root.chart-w);
+        viewbox-height: max(10, root.chart-h);
         commands: root.line-path;
         stroke: root.stroke-color;
         stroke-width: 1.6px;
+    }
+
+    // Quiet Task-Manager-style scale labels
+    if root.show-grid && root.max-label != "" : Text {
+        x: parent.width - self.width - 8px;
+        y: 5px;
+        text: root.max-label;
+        font-family: Theme.font-ui;
+        font-size: 9.5px;
+        color: Theme.text-muted;
+    }
+
+    if root.show-grid && root.span-label != "" : Text {
+        x: 8px;
+        y: parent.height - self.height - 5px;
+        text: root.span-label;
+        font-family: Theme.font-ui;
+        font-size: 9.5px;
+        color: Theme.text-muted;
+    }
+
+    if root.show-grid && root.min-label != "" : Text {
+        x: parent.width - self.width - 8px;
+        y: parent.height - self.height - 5px;
+        text: root.min-label;
+        font-family: Theme.font-ui;
+        font-size: 9.5px;
+        color: Theme.text-muted;
     }
 }
