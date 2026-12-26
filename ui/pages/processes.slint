@@ -51,25 +51,28 @@ component ContextMenuItem inherits Rectangle {
 
 component PriorityChip inherits Rectangle {
     in property <string> label;
+    in property <bool> enabled: true;
     callback clicked();
 
     height: 24px;
     horizontal-stretch: 1;
     border-radius: 4px;
-    background: t.has-hover ? Theme.accent : Theme.input-bg;
+    background: root.enabled && t.has-hover ? Theme.accent : Theme.input-bg;
     border-width: 1px;
     border-color: Theme.card-border;
+    opacity: root.enabled ? 1.0 : 0.4;
 
     Text {
         text: root.label;
         font-family: Theme.font-ui;
         font-size: 10px;
-        color: t.has-hover ? Theme.on-accent : Theme.text-secondary;
+        color: root.enabled && t.has-hover ? Theme.on-accent : Theme.text-secondary;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
 
     t := TouchArea {
+        enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
@@ -82,6 +85,7 @@ export component ProcessesPage inherits Rectangle {
     in-out property <string> selected-name: "";
     in-out property <string> selected-path: "";
     in-out property <bool> selected-efficiency: false;
+    in-out property <int> selected-group-count: 1;
     in property <string> status-message: "";
     in property <bool> status-is-error: false;
     in-out property <int> sort-column: 3; // -1=None, 0=Name,1=PID,2=Status,3=CPU,4=Memory,5=Disk,6=GPU
@@ -438,14 +442,18 @@ export component ProcessesPage inherits Rectangle {
                     vertical-stretch: 1;
 
                     for row in root.rows : Rectangle {
+                        property <bool> is-selected: root.group-by-app
+                            ? (root.selected-name != "" && root.selected-name == row.name)
+                            : root.selected-pid == row.pid;
+
                         height: 29px;
-                        background: root.selected-pid == row.pid
+                        background: self.is-selected
                             ? Theme.accent-subtle
                             : row-touch.has-hover
                                 ? Theme.row-hover
                                 : transparent;
 
-                        if root.selected-pid == row.pid : Rectangle {
+                        if self.is-selected : Rectangle {
                             x: 0px;
                             y: 6px;
                             width: 3px;
@@ -617,6 +625,7 @@ export component ProcessesPage inherits Rectangle {
                                 root.selected-name = row.name;
                                 root.selected-path = row.exe-path;
                                 root.selected-efficiency = row.efficiency-mode;
+                                root.selected-group-count = row.group-count;
                                 root.ctx-open = false;
                                 root.list-focused();
                             }
@@ -626,6 +635,7 @@ export component ProcessesPage inherits Rectangle {
                                     root.selected-name = row.name;
                                     root.selected-path = row.exe-path;
                                     root.selected-efficiency = row.efficiency-mode;
+                                    root.selected-group-count = row.group-count;
                                     root.ctx-x = max(8px, min(root.width - 228px, self.absolute-position.x - root.absolute-position.x + self.mouse-x));
                                     if (self.absolute-position.y - root.absolute-position.y + self.mouse-y) > root.height - 282px {
                                         root.ctx-y = max(44px, min(root.height - 282px, (self.absolute-position.y - root.absolute-position.y + self.mouse-y) - 274px));
@@ -686,7 +696,7 @@ export component ProcessesPage inherits Rectangle {
             }
             ContextMenuItem {
                 label: "Restart process";
-                enabled: root.selected-path != "";
+                enabled: root.selected-path != "" && root.selected-group-count <= 1;
                 clicked => {
                     root.ctx-open = false;
                     root.restart-task(root.selected-pid, root.selected-path);
@@ -694,7 +704,7 @@ export component ProcessesPage inherits Rectangle {
             }
             ContextMenuItem {
                 label: root.selected-efficiency ? "Disable Efficiency mode" : "Turn on Efficiency mode";
-                enabled: root.selected-pid > 4;
+                enabled: root.selected-pid > 4 && root.selected-group-count <= 1;
                 clicked => {
                     root.ctx-open = false;
                     root.toggle-efficiency-mode(root.selected-pid, !root.selected-efficiency);
@@ -719,11 +729,11 @@ export component ProcessesPage inherits Rectangle {
 
                 HorizontalLayout {
                     spacing: 3px;
-                    PriorityChip { label: "Low"; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 0); } }
-                    PriorityChip { label: "Bel"; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 1); } }
-                    PriorityChip { label: "Norm"; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 2); } }
-                    PriorityChip { label: "Abv"; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 3); } }
-                    PriorityChip { label: "High"; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 4); } }
+                    PriorityChip { label: "Low"; enabled: root.selected-group-count <= 1; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 0); } }
+                    PriorityChip { label: "Bel"; enabled: root.selected-group-count <= 1; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 1); } }
+                    PriorityChip { label: "Norm"; enabled: root.selected-group-count <= 1; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 2); } }
+                    PriorityChip { label: "Abv"; enabled: root.selected-group-count <= 1; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 3); } }
+                    PriorityChip { label: "High"; enabled: root.selected-group-count <= 1; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 4); } }
                 }
             }
 
@@ -746,7 +756,8 @@ export component ProcessesPage inherits Rectangle {
                 }
             }
             ContextMenuItem {
-                label: "Copy PID (" + root.selected-pid + ")";
+                label: root.selected-group-count > 1 ? "Copy PID (group)" : "Copy PID (" + root.selected-pid + ")";
+                enabled: root.selected-group-count <= 1;
                 clicked => {
                     root.ctx-open = false;
                     root.copy-text(root.selected-pid + "", "Copied PID");

@@ -1,3 +1,38 @@
+/// RAII guard initializing a thread as a COM Single-Threaded Apartment (STA)
+/// so shell APIs such as `SHGetFileInfoW` resolve icons reliably off the UI thread.
+pub struct ComStaGuard {
+    #[cfg(windows)]
+    initialized: bool,
+}
+
+impl ComStaGuard {
+    pub fn new() -> Self {
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            Self {
+                initialized: hr.is_ok(),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.initialized {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
 /// Small extracted RGBA icon buffer suitable for sending from background threads
 /// to the Slint UI thread (`slint::Image` must be created on the UI thread).
 #[derive(Debug, Clone)]

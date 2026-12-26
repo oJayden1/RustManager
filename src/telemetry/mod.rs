@@ -80,6 +80,8 @@ impl TelemetryWorker {
         let handle = std::thread::Builder::new()
             .name("rustmanager-telemetry".into())
             .spawn(move || {
+                // Initialize STA COM on the worker thread so SHGetFileInfoW resolves shell icons reliably.
+                let _com_sta = crate::platform::icons::ComStaGuard::new();
                 let mut visible = initial_visible;
                 let mut active_tab = initial_tab;
                 let mut interval = initial_interval.max(Duration::from_millis(500));
@@ -97,7 +99,7 @@ impl TelemetryWorker {
 
                 // Prime initial sample immediately if starting visible.
                 if visible {
-                    let perf = sensor_collector.collect(&mut sys);
+                    let perf = sensor_collector.collect(&mut sys, active_tab == ActiveTab::Performance);
                     last_summary = summary_from_perf(&perf);
                     match active_tab {
                         ActiveTab::Processes => {
@@ -206,7 +208,7 @@ impl TelemetryWorker {
 
                     match active_tab {
                         ActiveTab::Processes => {
-                            let perf = sensor_collector.collect(&mut sys);
+                            let perf = sensor_collector.collect(&mut sys, false);
                             last_summary = summary_from_perf(&perf);
                             cached_procs = proc_collector
                                 .refresh(&mut sys, &sensor_collector.last_gpu_by_pid);
@@ -226,7 +228,7 @@ impl TelemetryWorker {
                             });
                         }
                         ActiveTab::Performance => {
-                            let perf = sensor_collector.collect(&mut sys);
+                            let perf = sensor_collector.collect(&mut sys, true);
                             last_summary = summary_from_perf(&perf);
                             on_snapshot(TelemetrySnapshot {
                                 total_process_count: perf.process_count,

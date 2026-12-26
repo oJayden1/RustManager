@@ -12,7 +12,7 @@ fn main() {
     embed_windows_resources();
 
     println!("cargo:rerun-if-changed=ui/");
-    println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-changed=Assets/icon.ico");
     println!("cargo:rerun-if-changed=build.rs");
 }
 
@@ -23,10 +23,10 @@ fn embed_windows_resources() {
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let icon_path = manifest_dir.join("assets").join("icon.ico");
+    let icon_path = manifest_dir.join("Assets").join("icon.ico");
     assert!(
         icon_path.is_file(),
-        "Missing assets/icon.ico at {}",
+        "Missing Assets/icon.ico at {}",
         icon_path.display()
     );
 

@@ -1569,7 +1569,7 @@ impl SensorCollector {
         }
     }
 
-    pub fn collect(&mut self, sys: &mut sysinfo::System) -> PerfSnapshot {
+    pub fn collect(&mut self, sys: &mut sysinfo::System, full_perf: bool) -> PerfSnapshot {
         sys.refresh_cpu_usage();
         let cpu_util = sys.global_cpu_usage().clamp(0.0, 100.0);
         let uptime_secs = sysinfo::System::uptime().unwrap_or(0);
@@ -1669,10 +1669,10 @@ impl SensorCollector {
                 }
             });
 
-        // Refresh NVMe/SSD temps and active network IP every ~5 seconds (low overhead).
+        // Refresh NVMe/SSD temps and active network IP every ~5 seconds when viewing Performance.
         self.tick_divider = self.tick_divider.wrapping_add(1);
         #[cfg(windows)]
-        if self.tick_divider % 5 == 0 {
+        if full_perf && self.tick_divider % 5 == 0 {
             self.cached_drives = win_sensors::read_drive_temperatures();
             let net = win_sensors::read_primary_network_info();
             self.net_adapter_name = net.0;

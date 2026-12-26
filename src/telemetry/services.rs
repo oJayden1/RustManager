@@ -280,53 +280,66 @@ mod win {
                 return Ok(Vec::new());
             }
 
+            let mut out = Vec::new();
             let mut buf = vec![0u8; bytes_needed as usize];
-            let res = EnumServicesStatusExW(
-                scm,
-                SC_ENUM_PROCESS_INFO,
-                SERVICE_WIN32,
-                SERVICE_STATE_ALL,
-                Some(&mut buf),
-                &mut bytes_needed,
-                &mut count,
-                Some(&mut resume),
-                PCWSTR::null(),
-            );
-            if res.is_err() && GetLastError() != ERROR_MORE_DATA {
-                return Err("Failed to enumerate Windows services.".into());
-            }
-
-            let items = std::slice::from_raw_parts(
-                buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
-                count as usize,
-            );
-            let mut out = Vec::with_capacity(items.len());
-            for it in items {
-                let name = if it.lpServiceName.is_null() {
-                    String::new()
-                } else {
-                    it.lpServiceName.to_string().unwrap_or_default()
-                };
-                if name.is_empty() {
-                    continue;
+            loop {
+                let mut chunk_count = 0u32;
+                let mut next_needed = 0u32;
+                let res = EnumServicesStatusExW(
+                    scm,
+                    SC_ENUM_PROCESS_INFO,
+                    SERVICE_WIN32,
+                    SERVICE_STATE_ALL,
+                    Some(&mut buf),
+                    &mut next_needed,
+                    &mut chunk_count,
+                    Some(&mut resume),
+                    PCWSTR::null(),
+                );
+                let more = res.is_err() && GetLastError() == ERROR_MORE_DATA;
+                if res.is_err() && !more {
+                    return Err("Failed to enumerate Windows services.".into());
                 }
-                let display_name = if it.lpDisplayName.is_null() {
-                    name.clone()
-                } else {
-                    it.lpDisplayName
-                        .to_string()
-                        .unwrap_or_else(|_| name.clone())
-                };
-                let state = it.ServiceStatusProcess.dwCurrentState.0;
-                let startup_type = query_startup_type(scm, PCWSTR(it.lpServiceName.0));
-                out.push(ServiceEntry {
-                    name,
-                    display_name,
-                    status: status_label(state).into(),
-                    startup_type: startup_type.into(),
-                    pid: it.ServiceStatusProcess.dwProcessId,
-                    is_running: state == SERVICE_RUNNING.0,
-                });
+
+                let items = std::slice::from_raw_parts(
+                    buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
+                    chunk_count as usize,
+                );
+                out.reserve(items.len());
+                for it in items {
+                    let name = if it.lpServiceName.is_null() {
+                        String::new()
+                    } else {
+                        it.lpServiceName.to_string().unwrap_or_default()
+                    };
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let display_name = if it.lpDisplayName.is_null() {
+                        name.clone()
+                    } else {
+                        it.lpDisplayName
+                            .to_string()
+                            .unwrap_or_else(|_| name.clone())
+                    };
+                    let state = it.ServiceStatusProcess.dwCurrentState.0;
+                    let startup_type = query_startup_type(scm, PCWSTR(it.lpServiceName.0));
+                    out.push(ServiceEntry {
+                        name,
+                        display_name,
+                        status: status_label(state).into(),
+                        startup_type: startup_type.into(),
+                        pid: it.ServiceStatusProcess.dwProcessId,
+                        is_running: state == SERVICE_RUNNING.0,
+                    });
+                }
+
+                if !more {
+                    break;
+                }
+                if next_needed as usize > buf.len() {
+                    buf.resize(next_needed as usize, 0);
+                }
             }
 
             out.sort_by(|a, b| {
