@@ -1,5 +1,8 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use crate::platform::icons::{extract_small_icon, RawIcon};
 use crate::platform::integration::is_elevated;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +45,7 @@ pub struct StartupEntry {
     pub scope: StartupScope,
     pub enabled: bool,
     pub requires_admin: bool,
+    pub icon: Option<Arc<RawIcon>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,6 +275,7 @@ mod win {
         run_subkey: &str,
         approved_subkey: &str,
         scope: StartupScope,
+        icon_cache: &mut HashMap<String, Option<Arc<RawIcon>>>,
         out: &mut Vec<StartupEntry>,
     ) {
         let sub_w = to_wide(run_subkey);
@@ -319,6 +324,7 @@ mod win {
                 let enabled = read_approved_flag(root, approved_subkey, &name);
                 let exe_path = extract_exe_path(&command);
                 let publisher = query_publisher(&exe_path);
+                let icon = cached_startup_icon(icon_cache, &exe_path);
 
                 out.push(StartupEntry {
                     name,
@@ -329,16 +335,34 @@ mod win {
                     scope,
                     enabled,
                     requires_admin: scope.requires_elevation(),
+                    icon,
                 });
             }
             let _ = RegCloseKey(key);
         }
     }
 
+    fn cached_startup_icon(
+        icon_cache: &mut HashMap<String, Option<Arc<RawIcon>>>,
+        path: &str,
+    ) -> Option<Arc<RawIcon>> {
+        if path.is_empty() {
+            return None;
+        }
+        let key = path.to_ascii_lowercase();
+        if let Some(found) = icon_cache.get(&key) {
+            return found.clone();
+        }
+        let extracted = extract_small_icon(path).map(Arc::new);
+        icon_cache.insert(key, extracted.clone());
+        extracted
+    }
+
     fn enum_startup_folder(
         folder: PathBuf,
         root: HKEY,
         scope: StartupScope,
+        icon_cache: &mut HashMap<String, Option<Arc<RawIcon>>>,
         out: &mut Vec<StartupEntry>,
     ) {
         let Ok(entries) = std::fs::read_dir(&folder) else {
@@ -358,6 +382,7 @@ mod win {
             let enabled = read_approved_flag(root, APPROVED_FOLDER, file_name);
             let cmd = path.to_string_lossy().into_owned();
             let publisher = query_publisher(&cmd);
+            let icon = cached_startup_icon(icon_cache, &cmd);
             out.push(StartupEntry {
                 name: file_name.to_string(),
                 publisher,
@@ -367,6 +392,7 @@ mod win {
                 scope,
                 enabled,
                 requires_admin: scope.requires_elevation(),
+                icon,
             });
         }
     }
@@ -447,11 +473,13 @@ mod win {
 
     pub fn list_startup_entries() -> Vec<StartupEntry> {
         let mut out = Vec::new();
+        let mut icon_cache: HashMap<String, Option<Arc<RawIcon>>> = HashMap::with_capacity(32);
         enum_run_key(
             HKEY_CURRENT_USER,
             HKCU_RUN,
             APPROVED_RUN,
             StartupScope::UserRegistry,
+            &mut icon_cache,
             &mut out,
         );
         enum_run_key(
@@ -459,6 +487,7 @@ mod win {
             HKLM_RUN,
             APPROVED_RUN,
             StartupScope::MachineRegistry,
+            &mut icon_cache,
             &mut out,
         );
         enum_run_key(
@@ -466,13 +495,20 @@ mod win {
             HKLM_RUN32,
             APPROVED_RUN32,
             StartupScope::MachineRegistry32,
+            &mut icon_cache,
             &mut out,
         );
 
         if let Some(appdata) = std::env::var_os("APPDATA") {
             let user_dir = PathBuf::from(appdata)
                 .join(r"Microsoft\Windows\Start Menu\Programs\Startup");
-            enum_startup_folder(user_dir, HKEY_CURRENT_USER, StartupScope::UserFolder, &mut out);
+            enum_startup_folder(
+                user_dir,
+                HKEY_CURRENT_USER,
+                StartupScope::UserFolder,
+                &mut icon_cache,
+                &mut out,
+            );
         }
         if let Some(progdata) = std::env::var_os("ProgramData") {
             let common_dir = PathBuf::from(progdata)
@@ -481,6 +517,7 @@ mod win {
                 common_dir,
                 HKEY_LOCAL_MACHINE,
                 StartupScope::MachineFolder,
+                &mut icon_cache,
                 &mut out,
             );
         }
@@ -569,6 +606,7 @@ mod tests {
                 scope: StartupScope::UserRegistry,
                 enabled: false,
                 requires_admin: false,
+                icon: None,
             },
             StartupEntry {
                 name: "Nearby Share".into(),
@@ -579,6 +617,7 @@ mod tests {
                 scope: StartupScope::MachineRegistry,
                 enabled: true,
                 requires_admin: true,
+                icon: None,
             },
             StartupEntry {
                 name: "AppAlpha".into(),
@@ -589,6 +628,7 @@ mod tests {
                 scope: StartupScope::UserFolder,
                 enabled: true,
                 requires_admin: false,
+                icon: None,
             },
         ];
 
