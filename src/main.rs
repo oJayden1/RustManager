@@ -20,15 +20,18 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 use crate::app_info::{protected_install_path, APP_NAME, APP_VERSION};
 use crate::cli::{should_relaunch_elevated, CliArgs};
 use crate::config::{ActiveTab, Config, StartupPrivilege, ThemeMode, ThemePreset};
+use crate::platform::hotkey::HotkeyHook;
 use crate::platform::integration::{self, IfeoStatus};
 use crate::platform::single_instance::{InstanceAcquisition, IpcCommand, PrimaryInstance};
 use crate::platform::win32_style;
 use crate::telemetry::processes::{
     self, format_bytes, format_rate, ProcessPriority, ProcessSortColumn,
 };
-use crate::telemetry::sensors::{format_mbps, format_uptime, PerfSnapshot};
-use crate::telemetry::services::{self, ServiceAction, ServiceEntry, ServiceFilter};
-use crate::telemetry::startup::{self, StartupEntry};
+use crate::telemetry::sensors::{build_svg_paths, format_mbps, format_uptime, PerfSnapshot};
+use crate::telemetry::services::{
+    self, ServiceAction, ServiceEntry, ServiceFilter, ServiceSortColumn,
+};
+use crate::telemetry::startup::{self, StartupEntry, StartupFilter, StartupSortColumn};
 use crate::telemetry::{StatusBarSummary, TelemetrySnapshot, TelemetryWorker, WorkerCommand};
 
 slint::include_modules!();
@@ -216,9 +219,12 @@ fn sync_theme_and_dwm(ui: &AppWindow, cfg: &Config) -> win32_style::ResolvedPale
     palette
 }
 
-fn sync_integration_state(ui: &AppWindow, cfg: &Config) {
+fn sync_integration_state(ui: &AppWindow, cfg: &Config, hotkey_active: bool) {
     let ifeo = integration::get_ifeo_status();
     ui.set_is_elevated(integration::is_elevated());
+    ui.set_start_minimized(cfg.start_minimized);
+    ui.set_ctrl_shift_esc_hook(cfg.ctrl_shift_esc_hook);
+    ui.set_hotkey_active(hotkey_active);
     ui.set_run_as_admin(cfg.run_as_admin);
     ui.set_startup_task_enabled(integration::is_startup_task_enabled());
     ui.set_startup_task_elevated(cfg.startup_privilege == StartupPrivilege::Elevated);
@@ -226,7 +232,7 @@ fn sync_integration_state(ui: &AppWindow, cfg: &Config) {
     ui.set_protected_path_text(pf.to_string_lossy().into_owned().into());
     ui.set_installed_in_pf(pf.is_file());
     ui.set_ifeo_status_label(ifeo.label().into());
-    ui.set_ifeo_is_rustmanager(matches!(ifeo, IfeoStatus::RustManager(_)));
+    ui.set_ifeo_is_active(!matches!(ifeo, IfeoStatus::Default));
     ui.set_manual_revert_cmd(integration::MANUAL_REVERT_COMMAND.into());
 }
 
@@ -267,7 +273,14 @@ fn apply_summary_bar(ui: &AppWindow, s: &StatusBarSummary) {
     ui.set_bar_gpu_temp(format_opt_temp(s.gpu_temp_c).into());
 }
 
-fn perf_snapshot_to_slint(p: &PerfSnapshot) -> PerfData {
+fn perf_snapshot_to_slint(p: &PerfSnapshot, chart_w: f32, chart_h: f32) -> PerfData {
+    let (cpu_line, cpu_fill) = build_svg_paths(&p.cpu_samples, chart_w, chart_h);
+    let (mem_line, mem_fill) = build_svg_paths(&p.mem_samples, chart_w, chart_h);
+    let (gpu0_line, gpu0_fill) = build_svg_paths(&p.gpu0_samples, chart_w, chart_h);
+    let (gpu1_line, gpu1_fill) = build_svg_paths(&p.gpu1_samples, chart_w, chart_h);
+    let (disk_line, disk_fill) = build_svg_paths(&p.disk_samples, chart_w, chart_h);
+    let (net_line, net_fill) = build_svg_paths(&p.net_samples, chart_w, chart_h);
+
     let drive_temps_text = if p.drive_temps.is_empty() {
         "—".into()
     } else {
@@ -342,8 +355,8 @@ fn perf_snapshot_to_slint(p: &PerfSnapshot) -> PerfData {
         cpu_threads_text: p.threads_count.to_string().into(),
         cpu_handles_text: p.handles_count.to_string().into(),
         uptime_text: format_uptime(p.uptime_secs).into(),
-        cpu_line: p.cpu_history_line.clone().into(),
-        cpu_fill: p.cpu_history_fill.clone().into(),
+        cpu_line: cpu_line.into(),
+        cpu_fill: cpu_fill.into(),
 
         mem_util_text: format!("{:.0}%", p.mem_util_pct).into(),
         mem_util_ratio: (p.mem_util_pct / 100.0).clamp(0.0, 1.0),
@@ -361,8 +374,8 @@ fn perf_snapshot_to_slint(p: &PerfSnapshot) -> PerfData {
             .map(|m| format!("{m} MT/s"))
             .unwrap_or_else(|| "—".into())
             .into(),
-        mem_line: p.mem_history_line.clone().into(),
-        mem_fill: p.mem_history_fill.clone().into(),
+        mem_line: mem_line.into(),
+        mem_fill: mem_fill.into(),
 
         gpu0_name: p.gpu0.name.clone().into(),
         gpu0_vendor: g0_vendor.into(),
@@ -374,8 +387,8 @@ fn perf_snapshot_to_slint(p: &PerfSnapshot) -> PerfData {
         gpu0_mem_clock_text: format_opt_mhz(p.gpu0.mem_clock_mhz).into(),
         gpu0_power_text: format_opt_watts(p.gpu0.power_watts).into(),
         gpu0_fan_text: g0_fan.into(),
-        gpu0_line: p.gpu0_history_line.clone().into(),
-        gpu0_fill: p.gpu0_history_fill.clone().into(),
+        gpu0_line: gpu0_line.into(),
+        gpu0_fill: gpu0_fill.into(),
 
         gpu1_present: g1_ref.is_some(),
         gpu1_name: g1_ref.map(|g| g.name.clone()).unwrap_or_default().into(),
@@ -391,22 +404,25 @@ fn perf_snapshot_to_slint(p: &PerfSnapshot) -> PerfData {
         gpu1_mem_clock_text: format_opt_mhz(g1_ref.and_then(|g| g.mem_clock_mhz)).into(),
         gpu1_power_text: format_opt_watts(g1_ref.and_then(|g| g.power_watts)).into(),
         gpu1_fan_text: g1_fan.into(),
-        gpu1_line: p.gpu1_history_line.clone().into(),
-        gpu1_fill: p.gpu1_history_fill.clone().into(),
+        gpu1_line: gpu1_line.into(),
+        gpu1_fill: gpu1_fill.into(),
 
         disk_active_text: format!("{:.0}%", p.disk_active_pct).into(),
         disk_read_text: format_rate(p.disk_read_bps).into(),
         disk_write_text: format_rate(p.disk_write_bps).into(),
         drive_temps_text: drive_temps_text.into(),
-        disk_line: p.disk_history_line.clone().into(),
-        disk_fill: p.disk_history_fill.clone().into(),
+        disk_line: disk_line.into(),
+        disk_fill: disk_fill.into(),
 
         net_adapter_name: p.net_adapter_name.clone().into(),
         net_ip_text: p.net_ip_v4.clone().into(),
         net_recv_text: format_mbps(p.net_recv_bps).into(),
         net_send_text: format_mbps(p.net_send_bps).into(),
-        net_line: p.net_history_line.clone().into(),
-        net_fill: p.net_history_fill.clone().into(),
+        net_line: net_line.into(),
+        net_fill: net_fill.into(),
+
+        chart_w: chart_w.max(10.0),
+        chart_h: chart_h.max(10.0),
 
         sensor_status_text: sensor_status_text.into(),
     }
@@ -585,8 +601,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_service_rows(ModelRc::from(service_model.clone()));
 
     let cfg = Arc::new(Mutex::new(initial_cfg.clone()));
+    let last_perf: Arc<Mutex<Option<PerfSnapshot>>> = Arc::new(Mutex::new(None));
+    let chart_size: Arc<Mutex<(f32, f32)>> = Arc::new(Mutex::new((760.0, 260.0)));
 
     let ui_weak_worker = ui.as_weak();
+    let last_perf_worker = Arc::clone(&last_perf);
+    let chart_size_worker = Arc::clone(&chart_size);
     let worker = Arc::new(TelemetryWorker::spawn(
         !start_minimized,
         initial_tab,
@@ -594,6 +614,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         initial_cfg.group_processes_by_app,
         move |snapshot: TelemetrySnapshot| {
             let weak = ui_weak_worker.clone();
+            let last_perf_in = Arc::clone(&last_perf_worker);
+            let chart_size_in = Arc::clone(&chart_size_worker);
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = weak.upgrade() {
                     apply_summary_bar(&ui, &snapshot.summary);
@@ -623,16 +645,55 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
 
                     if let Some(perf) = snapshot.perf {
-                        ui.set_perf_data(perf_snapshot_to_slint(&perf));
+                        let (cw, ch) = *chart_size_in.lock().unwrap();
+                        ui.set_perf_data(perf_snapshot_to_slint(&perf, cw, ch));
+                        *last_perf_in.lock().unwrap() = Some(perf);
                     }
                 }
             });
         },
     ));
 
+    // Global live Ctrl+Shift+Esc hotkey hook (keeps manual Windows Task Manager untouched)
+    let hotkey_slot: Arc<Mutex<Option<HotkeyHook>>> = Arc::new(Mutex::new(None));
+    let make_hotkey_trigger = {
+        let weak = ui.as_weak();
+        let worker_c = Arc::clone(&worker);
+        let cfg_c = Arc::clone(&cfg);
+        move || -> Arc<dyn Fn() + Send + Sync + 'static> {
+            let weak_in = weak.clone();
+            let worker_in = Arc::clone(&worker_c);
+            let cfg_in = Arc::clone(&cfg_c);
+            Arc::new(move || {
+                let w = weak_in.clone();
+                let wk = Arc::clone(&worker_in);
+                let cf = Arc::clone(&cfg_in);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = w.upgrade() {
+                        let guard = cf.lock().unwrap();
+                        show_window(&ui, &guard, &wk, None);
+                    }
+                });
+            })
+        }
+    };
+
+    if initial_cfg.ctrl_shift_esc_hook {
+        match HotkeyHook::start(make_hotkey_trigger()) {
+            Ok(hook) => {
+                *hotkey_slot.lock().unwrap() = Some(hook);
+            }
+            Err(msg) => {
+                ui.set_settings_status_error(true);
+                ui.set_settings_status(msg.into());
+            }
+        }
+    }
+
     let _palette = {
         let guard = cfg.lock().unwrap();
-        sync_integration_state(&ui, &guard);
+        let hk_active = hotkey_slot.lock().unwrap().is_some();
+        sync_integration_state(&ui, &guard, hk_active);
         diag("integration_synced");
         let p = sync_theme_and_dwm(&ui, &guard);
         diag("theme_synced");
@@ -702,11 +763,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         let worker_c = Arc::clone(&worker);
         let cfg_c = Arc::clone(&cfg);
+        let hk_c = Arc::clone(&hotkey_slot);
         MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             let target_id = event.id;
             let weak_inner = weak.clone();
             let worker_inner = Arc::clone(&worker_c);
             let cfg_inner = Arc::clone(&cfg_c);
+            let hk_inner = Arc::clone(&hk_c);
             let id_open = id_open.clone();
             let id_processes = id_processes.clone();
             let id_performance = id_performance.clone();
@@ -737,7 +800,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if integration::is_elevated() {
                         let res = integration::disable_ifeo_override(&mut guard);
                         if let Some(ui) = weak_inner.upgrade() {
-                            sync_integration_state(&ui, &guard);
+                            let hk_active = hk_inner.lock().unwrap().is_some();
+                            sync_integration_state(&ui, &guard, hk_active);
                             match res {
                                 Ok(()) => {
                                     ui.set_settings_status_error(false);
@@ -800,43 +864,77 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Filter/sort/group state for Processes
     let filter_state = Arc::new(Mutex::new((
         String::new(),
-        ProcessSortColumn::Cpu,
+        Some(ProcessSortColumn::Cpu),
         true,
         initial_cfg.group_processes_by_app,
     )));
 
-    // Cached lists for Startup Apps and Services
+    // Cached lists + filter/sort states for Startup Apps and Services
     let startup_cache: Arc<Mutex<Vec<StartupEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    let startup_filter: Arc<Mutex<(String, StartupFilter, Option<StartupSortColumn>, bool)>> =
+        Arc::new(Mutex::new((String::new(), StartupFilter::All, None, false)));
     let service_cache: Arc<Mutex<Vec<ServiceEntry>>> = Arc::new(Mutex::new(Vec::new()));
-    let service_filter: Arc<Mutex<(String, ServiceFilter)>> =
-        Arc::new(Mutex::new((String::new(), ServiceFilter::All)));
+    let service_filter: Arc<Mutex<(String, ServiceFilter, Option<ServiceSortColumn>, bool)>> =
+        Arc::new(Mutex::new((String::new(), ServiceFilter::All, None, false)));
+
+    let apply_startup_filter = {
+        let weak = ui.as_weak();
+        let cache = Arc::clone(&startup_cache);
+        let filter = Arc::clone(&startup_filter);
+        move || {
+            let entries = cache.lock().unwrap().clone();
+            let (q, sf, sc, sd) = filter.lock().unwrap().clone();
+            let filtered = startup::filter_and_sort_startup(&entries, &q, sf, sc, sd);
+            if let Some(ui) = weak.upgrade() {
+                let mapped: Vec<StartupRowData> = filtered
+                    .into_iter()
+                    .map(|(orig_idx, e)| StartupRowData {
+                        index: orig_idx as i32,
+                        name: e.name.into(),
+                        publisher: e.publisher.into(),
+                        command: e.command.into(),
+                        exe_path: e.exe_path.into(),
+                        source_label: e.source_label.into(),
+                        enabled: e.enabled,
+                        requires_admin: e.requires_admin,
+                    })
+                    .collect();
+                ui.set_startup_total_count(entries.len() as i32);
+                sync_model_rc(&ui.get_startup_rows(), mapped);
+            }
+        }
+    };
 
     let reload_startup = {
         let weak = ui.as_weak();
         let cache = Arc::clone(&startup_cache);
+        let filter = Arc::clone(&startup_filter);
         move || {
             let weak_in = weak.clone();
             let cache_in = Arc::clone(&cache);
+            let filter_in = Arc::clone(&filter);
             std::thread::spawn(move || {
                 let entries = startup::list_startup_entries();
+                let total = entries.len();
                 *cache_in.lock().unwrap() = entries.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = weak_in.upgrade() {
-                        let mapped: Vec<StartupRowData> = entries
-                            .iter()
-                            .enumerate()
-                            .map(|(i, e)| StartupRowData {
-                                index: i as i32,
-                                name: e.name.clone().into(),
-                                publisher: e.publisher.clone().into(),
-                                command: e.command.clone().into(),
-                                exe_path: e.exe_path.clone().into(),
-                                source_label: e.source_label.clone().into(),
+                        let (q, sf, sc, sd) = filter_in.lock().unwrap().clone();
+                        let filtered = startup::filter_and_sort_startup(&entries, &q, sf, sc, sd);
+                        let mapped: Vec<StartupRowData> = filtered
+                            .into_iter()
+                            .map(|(orig_idx, e)| StartupRowData {
+                                index: orig_idx as i32,
+                                name: e.name.into(),
+                                publisher: e.publisher.into(),
+                                command: e.command.into(),
+                                exe_path: e.exe_path.into(),
+                                source_label: e.source_label.into(),
                                 enabled: e.enabled,
                                 requires_admin: e.requires_admin,
                             })
                             .collect();
-                        ui.set_startup_total_count(mapped.len() as i32);
+                        ui.set_startup_total_count(total as i32);
                         sync_model_rc(&ui.get_startup_rows(), mapped);
                     }
                 });
@@ -850,8 +948,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let filter = Arc::clone(&service_filter);
         move || {
             let rows = cache.lock().unwrap().clone();
-            let (q, sf) = filter.lock().unwrap().clone();
-            let filtered = services::filter_services(&rows, &q, sf);
+            let (q, sf, sc, sd) = filter.lock().unwrap().clone();
+            let filtered = services::filter_and_sort_services(&rows, &q, sf, sc, sd);
             if let Some(ui) = weak.upgrade() {
                 let mapped: Vec<ServiceRowData> = filtered
                     .into_iter()
@@ -889,8 +987,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         match res {
                             Ok(rows) => {
                                 let total = rows.len();
-                                let (q, sf) = filter_in.lock().unwrap().clone();
-                                let filtered = services::filter_services(&rows, &q, sf);
+                                let (q, sf, sc, sd) = filter_in.lock().unwrap().clone();
+                                let filtered =
+                                    services::filter_and_sort_services(&rows, &q, sf, sc, sd);
                                 *cache_in.lock().unwrap() = rows;
                                 let mapped: Vec<ServiceRowData> = filtered
                                     .into_iter()
@@ -936,6 +1035,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let rsv = reload_services.clone();
         let weak = ui.as_weak();
         let cfg_c = Arc::clone(&cfg);
+        let hk_c = Arc::clone(&hotkey_slot);
         ui.on_tab_changed(move |idx| {
             let tab = ActiveTab::from_index(idx);
             worker_c.send(WorkerCommand::SetActiveTab(tab));
@@ -947,7 +1047,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ActiveTab::Services => rsv(),
                 ActiveTab::Settings => {
                     if let Some(ui) = weak.upgrade() {
-                        sync_integration_state(&ui, &cfg_c.lock().unwrap());
+                        let hk_active = hk_c.lock().unwrap().is_some();
+                        sync_integration_state(&ui, &cfg_c.lock().unwrap(), hk_active);
+                    }
+                }
+            }
+        });
+    }
+
+    // Performance chart viewport resize callback (keeps graphs 100% edge-to-edge)
+    {
+        let weak = ui.as_weak();
+        let last_perf_c = Arc::clone(&last_perf);
+        let chart_size_c = Arc::clone(&chart_size);
+        ui.on_perf_chart_resized(move |w, h| {
+            let cw = w.clamp(60.0, 4096.0);
+            let ch = h.clamp(60.0, 2160.0);
+            let changed = {
+                let mut sz = chart_size_c.lock().unwrap();
+                if (sz.0 - cw).abs() >= 2.0 || (sz.1 - ch).abs() >= 2.0 {
+                    *sz = (cw, ch);
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                if let Some(perf) = last_perf_c.lock().unwrap().as_ref() {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_perf_data(perf_snapshot_to_slint(perf, cw, ch));
                     }
                 }
             }
@@ -981,10 +1109,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         let worker_c = Arc::clone(&worker);
         let fs_c = Arc::clone(&filter_state);
-        ui.on_process_sort_changed(move |col, desc| {
+        ui.on_process_sort_changed(move |col, dir| {
             let mut st = fs_c.lock().unwrap();
-            st.1 = ProcessSortColumn::from_index(col);
-            st.2 = desc;
+            st.1 = if dir == 0 || col < 0 {
+                None
+            } else {
+                Some(ProcessSortColumn::from_index(col))
+            };
+            st.2 = dir == 2;
             worker_c.send(WorkerCommand::SetProcessFilter {
                 query: st.0.clone(),
                 sort_col: st.1,
@@ -1155,6 +1287,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Startup Apps callbacks
     {
+        let filter = Arc::clone(&startup_filter);
+        let asf = apply_startup_filter.clone();
+        ui.on_startup_search_changed(move |q| {
+            filter.lock().unwrap().0 = q.to_string();
+            asf();
+        });
+    }
+    {
+        let filter = Arc::clone(&startup_filter);
+        let asf = apply_startup_filter.clone();
+        ui.on_startup_state_filter_changed(move |idx| {
+            filter.lock().unwrap().1 = StartupFilter::from_index(idx);
+            asf();
+        });
+    }
+    {
+        let filter = Arc::clone(&startup_filter);
+        let asf = apply_startup_filter.clone();
+        ui.on_startup_sort_changed(move |col, dir| {
+            let mut st = filter.lock().unwrap();
+            st.2 = if dir == 0 || col < 0 {
+                None
+            } else {
+                StartupSortColumn::from_index(col)
+            };
+            st.3 = dir == 2;
+            drop(st);
+            asf();
+        });
+    }
+    {
         let rs = reload_startup.clone();
         ui.on_startup_refresh(move || rs());
     }
@@ -1220,6 +1383,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     {
+        let filter = Arc::clone(&service_filter);
+        let af = apply_services_filter.clone();
+        ui.on_services_sort_changed(move |col, dir| {
+            let mut st = filter.lock().unwrap();
+            st.2 = if dir == 0 || col < 0 {
+                None
+            } else {
+                ServiceSortColumn::from_index(col)
+            };
+            st.3 = dir == 2;
+            drop(st);
+            af();
+        });
+    }
+    {
         let rsv = reload_services.clone();
         ui.on_services_refresh(move || rsv());
     }
@@ -1259,8 +1437,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         if let Ok(rows) = refreshed {
                             let total = rows.len();
-                            let (q, sf) = filter_in.lock().unwrap().clone();
-                            let filtered = services::filter_services(&rows, &q, sf);
+                            let (q, sf, sc, sd) = filter_in.lock().unwrap().clone();
+                            let filtered =
+                                services::filter_and_sort_services(&rows, &q, sf, sc, sd);
                             *cache_in.lock().unwrap() = rows;
                             let mapped: Vec<ServiceRowData> = filtered
                                 .into_iter()
@@ -1375,7 +1554,91 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Milestone 4 Integration callbacks
+    // Windows Integration callbacks
+    {
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        ui.on_toggle_start_minimized(move |enabled| {
+            let mut guard = cfg_c.lock().unwrap();
+            guard.start_minimized = enabled;
+            let _ = guard.save();
+            if let Some(ui) = weak.upgrade() {
+                ui.set_settings_status_error(false);
+                ui.set_settings_status(
+                    if enabled {
+                        "RustManager will start minimized in the system tray."
+                    } else {
+                        "RustManager will show its window on manual launch (logon task still starts in tray)."
+                    }
+                    .into(),
+                );
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        let hk_c = Arc::clone(&hotkey_slot);
+        let make_trigger = make_hotkey_trigger.clone();
+        ui.on_toggle_ctrl_shift_esc_hook(move |enabled| {
+            let mut guard = cfg_c.lock().unwrap();
+            guard.ctrl_shift_esc_hook = enabled;
+            let _ = guard.save();
+
+            let mut msg: String;
+            let mut is_err = false;
+
+            if enabled {
+                let already_active = hk_c.lock().unwrap().is_some();
+                if !already_active {
+                    match HotkeyHook::start(make_trigger()) {
+                        Ok(hook) => {
+                            *hk_c.lock().unwrap() = Some(hook);
+                            msg = "Ctrl+Shift+Esc shortcut hook active. Manual Task Manager launches stay unaffected.".into();
+                        }
+                        Err(e) => {
+                            is_err = true;
+                            msg = e;
+                        }
+                    }
+                } else {
+                    msg = "Ctrl+Shift+Esc shortcut hook is already active.".into();
+                }
+
+                // Clean up any legacy RustManager IFEO override automatically if running elevated
+                // so Start Menu / Search immediately opens real Windows Task Manager.
+                if !is_err
+                    && matches!(integration::get_ifeo_status(), IfeoStatus::RustManager(_))
+                {
+                    if integration::is_elevated() {
+                        match integration::disable_ifeo_override(&mut guard) {
+                            Ok(()) => {
+                                msg = "Ctrl+Shift+Esc hook active and legacy IFEO override removed — Start Menu now opens Windows Task Manager.".into();
+                            }
+                            Err(e) => {
+                                is_err = true;
+                                msg = format!("Hook active, but failed to clear legacy IFEO override: {e}");
+                            }
+                        }
+                    } else {
+                        msg = "Ctrl+Shift+Esc hook active. Run elevated and click 'Restore Windows Task Manager' to clear the old IFEO override.".into();
+                    }
+                }
+            } else {
+                if let Some(mut hook) = hk_c.lock().unwrap().take() {
+                    hook.stop();
+                }
+                msg = "Ctrl+Shift+Esc shortcut hook disabled (Windows Task Manager handles Ctrl+Shift+Esc).".into();
+            }
+
+            if let Some(ui) = weak.upgrade() {
+                let hk_active = hk_c.lock().unwrap().is_some();
+                sync_integration_state(&ui, &guard, hk_active);
+                ui.set_settings_status_error(is_err);
+                ui.set_settings_status(msg.into());
+            }
+        });
+    }
     {
         let weak = ui.as_weak();
         let cfg_c = Arc::clone(&cfg);
@@ -1406,6 +1669,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = ui.as_weak();
         let cfg_c = Arc::clone(&cfg);
+        let hk_c = Arc::clone(&hotkey_slot);
         ui.on_toggle_startup_task(move |enabled| {
             let priv_level = cfg_c.lock().unwrap().startup_privilege;
             let res = integration::set_startup_task(enabled, priv_level, None);
@@ -1415,7 +1679,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         ui.set_settings_status_error(false);
                         ui.set_settings_status(
                             if enabled {
-                                "Scheduled logon startup task created."
+                                "Scheduled logon startup task created (starts minimized in tray)."
                             } else {
                                 "Scheduled logon startup task removed."
                             }
@@ -1427,13 +1691,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         ui.set_settings_status(msg.into());
                     }
                 }
-                sync_integration_state(&ui, &cfg_c.lock().unwrap());
+                let hk_active = hk_c.lock().unwrap().is_some();
+                sync_integration_state(&ui, &cfg_c.lock().unwrap(), hk_active);
             }
         });
     }
     {
         let weak = ui.as_weak();
         let cfg_c = Arc::clone(&cfg);
+        let hk_c = Arc::clone(&hotkey_slot);
         ui.on_set_startup_privilege(move |elevated| {
             let level = if elevated {
                 StartupPrivilege::Elevated
@@ -1464,7 +1730,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             ui.set_settings_status(msg.into());
                         }
                     }
-                    sync_integration_state(&ui, &cfg_c.lock().unwrap());
+                    let hk_active = hk_c.lock().unwrap().is_some();
+                    sync_integration_state(&ui, &cfg_c.lock().unwrap(), hk_active);
                 }
             }
         });
@@ -1472,6 +1739,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = ui.as_weak();
         let cfg_c = Arc::clone(&cfg);
+        let hk_c = Arc::clone(&hotkey_slot);
         ui.on_install_program_files(move || {
             let res = integration::install_to_program_files();
             if let Some(ui) = weak.upgrade() {
@@ -1488,7 +1756,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         ui.set_settings_status(msg.into());
                     }
                 }
-                sync_integration_state(&ui, &cfg_c.lock().unwrap());
+                let hk_active = hk_c.lock().unwrap().is_some();
+                sync_integration_state(&ui, &cfg_c.lock().unwrap(), hk_active);
             }
         });
     }
@@ -1515,33 +1784,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = ui.as_weak();
         let cfg_c = Arc::clone(&cfg);
-        ui.on_replace_taskmgr(move || {
-            let mut guard = cfg_c.lock().unwrap();
-            let res = integration::enable_ifeo_override(&mut guard);
-            if let Some(ui) = weak.upgrade() {
-                match res {
-                    Ok(path) => {
-                        ui.set_settings_status_error(false);
-                        ui.set_settings_status(
-                            format!(
-                                "Ctrl+Shift+Esc now launches {} (verified).",
-                                path.display()
-                            )
-                            .into(),
-                        );
-                    }
-                    Err(msg) => {
-                        ui.set_settings_status_error(true);
-                        ui.set_settings_status(msg.into());
-                    }
-                }
-                sync_integration_state(&ui, &guard);
-            }
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        let cfg_c = Arc::clone(&cfg);
+        let hk_c = Arc::clone(&hotkey_slot);
         ui.on_restore_taskmgr(move || {
             let mut guard = cfg_c.lock().unwrap();
             let res = integration::disable_ifeo_override(&mut guard);
@@ -1549,14 +1792,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 match res {
                     Ok(()) => {
                         ui.set_settings_status_error(false);
-                        ui.set_settings_status("Windows Task Manager restored.".into());
+                        ui.set_settings_status(
+                            "Windows Task Manager restored (Start Menu now opens real Task Manager)."
+                                .into(),
+                        );
                     }
                     Err(msg) => {
                         ui.set_settings_status_error(true);
                         ui.set_settings_status(msg.into());
                     }
                 }
-                sync_integration_state(&ui, &guard);
+                let hk_active = hk_c.lock().unwrap().is_some();
+                sync_integration_state(&ui, &guard, hk_active);
             }
         });
     }
@@ -1650,6 +1897,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     slint::run_event_loop_until_quit()?;
 
     let _ = cfg.lock().unwrap().save();
+    if let Some(mut hook) = hotkey_slot.lock().unwrap().take() {
+        hook.stop();
+    }
     primary.shutdown();
     worker.send(WorkerCommand::Shutdown);
     AOT_MENU_ITEM.with(|slot| *slot.borrow_mut() = None);

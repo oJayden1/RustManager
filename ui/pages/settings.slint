@@ -104,15 +104,18 @@ export component SettingsPage inherits Rectangle {
     in property <string> system-accent-hex: "#60CDFF";
     in property <int> windows-build: 0;
 
-    // Milestone 4 System Integration state
+    // Windows System Integration state
     in property <bool> is-elevated: false;
+    in-out property <bool> start-minimized: false;
+    in-out property <bool> ctrl-shift-esc-hook: true;
+    in property <bool> hotkey-active: false;
     in-out property <bool> run-as-admin: false;
     in-out property <bool> startup-task-enabled: false;
     in-out property <bool> startup-task-elevated: true;
     in property <string> protected-path-text: "C:\\Program Files\\RustManager\\RustManager.exe";
     in property <bool> installed-in-pf: false;
     in property <string> ifeo-status-label: "Windows Default";
-    in property <bool> ifeo-is-rustmanager: false;
+    in property <bool> ifeo-is-active: false;
     in property <string> manual-revert-cmd: "";
     in property <string> status-message: "";
     in property <bool> status-is-error: false;
@@ -125,12 +128,13 @@ export component SettingsPage inherits Rectangle {
     callback custom-color-changed(float, float, float);
     callback refresh-changed(int);
 
+    callback toggle-start-minimized(bool);
+    callback toggle-ctrl-shift-esc-hook(bool);
     callback toggle-run-as-admin(bool);
     callback toggle-startup-task(bool);
     callback set-startup-privilege(bool);
     callback install-program-files();
     callback create-desktop-shortcut();
-    callback replace-taskmgr();
     callback restore-taskmgr();
     callback copy-revert-cmd();
 
@@ -319,7 +323,7 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
-            // ---- Milestone 4: Windows System Integration ----
+            // ---- Windows System Integration ----
             Text {
                 text: "WINDOWS INTEGRATION";
                 font-family: Theme.font-ui;
@@ -328,27 +332,131 @@ export component SettingsPage inherits Rectangle {
                 color: Theme.text-muted;
             }
 
-            // Always run as Administrator
+            // Live Ctrl+Shift+Esc Shortcut Hook (keeps manual Windows Task Manager intact)
             FluentCard {
-                height: 60px;
-                HorizontalLayout {
-                    padding-left: 16px;
-                    padding-right: 16px;
-                    alignment: space-between;
-                    VerticalLayout {
-                        alignment: center;
-                        spacing: 2px;
-                        Text { text: "Always Run as Administrator"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.text-primary; }
-                        Text { text: root.is-elevated ? "Currently running elevated" : "Relaunches with UAC prompt on startup"; font-family: Theme.font-ui; font-size: 11.5px; color: Theme.text-secondary; }
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 10px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text { text: "Ctrl+Shift+Esc Shortcut"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.text-primary; }
+                            Text {
+                                text: "Opens RustManager while running in the tray; Start Menu, Search, and exit/crash always open Windows Task Manager";
+                                font-family: Theme.font-ui;
+                                font-size: 11.5px;
+                                color: Theme.text-secondary;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: end;
+
+                            Rectangle {
+                                height: 24px;
+                                border-radius: 12px;
+                                background: root.hotkey-active ? Theme.accent-subtle : Theme.input-bg;
+                                border-width: 1px;
+                                border-color: root.hotkey-active ? Theme.accent : Theme.card-border;
+                                y: (parent.height - self.height) / 2;
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    Text {
+                                        text: root.hotkey-active
+                                            ? (root.is-elevated ? "Active (Elevated)" : "Active (Standard)")
+                                            : "Off";
+                                        font-family: Theme.font-ui;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: root.hotkey-active ? Theme.accent : Theme.text-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            Switch {
+                                checked: root.ctrl-shift-esc-hook;
+                                toggled => {
+                                    root.ctrl-shift-esc-hook = self.checked;
+                                    root.toggle-ctrl-shift-esc-hook(self.checked);
+                                }
+                            }
+                        }
                     }
-                    Switch {
-                        checked: root.run-as-admin;
-                        toggled => { root.run-as-admin = self.checked; root.toggle-run-as-admin(self.checked); }
+
+                    if root.hotkey-active && !root.is-elevated : Text {
+                        text: "Tip: Run elevated (or enable Elevated logon startup below) so Ctrl+Shift+Esc also works while an admin window is focused.";
+                        font-family: Theme.font-ui;
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        wrap: word-wrap;
                     }
                 }
             }
 
-            // Task Scheduler Logon Task (default Elevated / HighestAvailable)
+            // Legacy IFEO Override Notice (shown only when a taskmgr.exe Debugger registry entry is present)
+            if root.ifeo-is-active : FluentCard {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text { text: "Legacy Task Manager Override Detected"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.status-warn; }
+                            Text {
+                                text: "A Windows IFEO Debugger registry entry (" + root.ifeo-status-label + ") is redirecting Start Menu Task Manager. Restore it so manual launches open real Windows Task Manager.";
+                                font-family: Theme.font-ui;
+                                font-size: 11.5px;
+                                color: Theme.text-secondary;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        SegmentedButton {
+                            label: "Restore Windows Task Manager";
+                            active: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.restore-taskmgr(); }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.divider; }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "Manual revert: " + root.manual-revert-cmd;
+                            font-family: Theme.font-ui;
+                            font-size: 10.5px;
+                            color: Theme.text-muted;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        SegmentedButton {
+                            label: "Copy";
+                            active: false;
+                            clicked => { root.copy-revert-cmd(); }
+                        }
+                    }
+                }
+            }
+
+            // Task Scheduler Logon Task (minimized in tray at Windows logon)
             FluentCard {
                 VerticalLayout {
                     padding: 16px;
@@ -357,8 +465,8 @@ export component SettingsPage inherits Rectangle {
                         alignment: space-between;
                         VerticalLayout {
                             spacing: 2px;
-                            Text { text: "Launch at Logon (Task Scheduler)"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.text-primary; }
-                            Text { text: "Starts silently in tray with zero UAC popup when Elevated"; font-family: Theme.font-ui; font-size: 11.5px; color: Theme.text-secondary; }
+                            Text { text: "Launch at Logon (Minimized in Tray)"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.text-primary; }
+                            Text { text: "Starts silently in the system tray at Windows logon with zero UAC popup when Elevated"; font-family: Theme.font-ui; font-size: 11.5px; color: Theme.text-secondary; }
                         }
                         Switch {
                             checked: root.startup-task-enabled;
@@ -387,44 +495,56 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
-            // Protected Install Path + IFEO Replace Ctrl+Shift+Esc
+            // Start Minimized in Tray on Launch
+            FluentCard {
+                height: 60px;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    alignment: space-between;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text { text: "Start Minimized in System Tray"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.text-primary; }
+                        Text { text: "Start hidden in the tray even when launched directly without --minimized"; font-family: Theme.font-ui; font-size: 11.5px; color: Theme.text-secondary; }
+                    }
+                    Switch {
+                        checked: root.start-minimized;
+                        toggled => { root.start-minimized = self.checked; root.toggle-start-minimized(self.checked); }
+                    }
+                }
+            }
+
+            // Always run as Administrator
+            FluentCard {
+                height: 60px;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    alignment: space-between;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text { text: "Always Run as Administrator"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.text-primary; }
+                        Text { text: root.is-elevated ? "Currently running elevated" : "Relaunches with UAC prompt on startup"; font-family: Theme.font-ui; font-size: 11.5px; color: Theme.text-secondary; }
+                    }
+                    Switch {
+                        checked: root.run-as-admin;
+                        toggled => { root.run-as-admin = self.checked; root.toggle-run-as-admin(self.checked); }
+                    }
+                }
+            }
+
+            // Protected Install Path & Shortcuts
             FluentCard {
                 VerticalLayout {
                     padding: 16px;
                     spacing: 10px;
 
-                    HorizontalLayout {
-                        alignment: space-between;
-                        spacing: 10px;
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 2px;
-                            Text { text: "Replace Task Manager (Ctrl+Shift+Esc)"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.text-primary; overflow: elide; }
-                            Text { text: "Installs to " + root.protected-path-text + " before setting IFEO Debugger"; font-family: Theme.font-ui; font-size: 11.5px; color: Theme.text-secondary; overflow: elide; }
-                        }
-
-                        // Live IFEO status badge
-                        Rectangle {
-                            height: 24px;
-                            border-radius: 12px;
-                            background: root.ifeo-is-rustmanager ? Theme.accent-subtle : Theme.input-bg;
-                            border-width: 1px;
-                            border-color: root.ifeo-is-rustmanager ? Theme.accent : Theme.card-border;
-                            y: (parent.height - self.height) / 2;
-
-                            HorizontalLayout {
-                                padding-left: 10px;
-                                padding-right: 10px;
-                                Text {
-                                    text: root.ifeo-status-label;
-                                    font-family: Theme.font-ui;
-                                    font-size: 11px;
-                                    font-weight: 600;
-                                    color: root.ifeo-is-rustmanager ? Theme.accent : Theme.text-secondary;
-                                    vertical-alignment: center;
-                                }
-                            }
-                        }
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Installation & Shortcuts"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.text-primary; }
+                        Text { text: "Installs to " + root.protected-path-text + " and creates an all-users Start Menu entry"; font-family: Theme.font-ui; font-size: 11.5px; color: Theme.text-secondary; overflow: elide; }
                     }
 
                     HorizontalLayout {
@@ -437,55 +557,9 @@ export component SettingsPage inherits Rectangle {
                         }
                         SegmentedButton {
                             horizontal-stretch: 1;
-                            label: "Replace Ctrl+Shift+Esc";
-                            active: root.ifeo-is-rustmanager;
-                            clicked => { root.replace-taskmgr(); }
-                        }
-                        SegmentedButton {
-                            horizontal-stretch: 1;
-                            label: "Restore Windows Task Manager";
-                            active: false;
-                            clicked => { root.restore-taskmgr(); }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        alignment: space-between;
-                        spacing: 8px;
-                        Text {
-                            horizontal-stretch: 1;
-                            text: "Creates Start Menu entry automatically on install; add an optional Desktop icon here.";
-                            font-family: Theme.font-ui;
-                            font-size: 11px;
-                            color: Theme.text-muted;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                        SegmentedButton {
                             label: "Create Desktop Shortcut";
                             active: false;
                             clicked => { root.create-desktop-shortcut(); }
-                        }
-                    }
-
-                    Rectangle { height: 1px; background: Theme.divider; }
-
-                    HorizontalLayout {
-                        alignment: space-between;
-                        spacing: 8px;
-                        Text {
-                            horizontal-stretch: 1;
-                            text: "Manual revert: " + root.manual-revert-cmd;
-                            font-family: Theme.font-ui;
-                            font-size: 10.5px;
-                            color: Theme.text-muted;
-                            overflow: elide;
-                            vertical-alignment: center;
-                        }
-                        SegmentedButton {
-                            label: "Copy";
-                            active: false;
-                            clicked => { root.copy-revert-cmd(); }
                         }
                     }
                 }

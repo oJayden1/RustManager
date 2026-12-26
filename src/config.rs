@@ -144,6 +144,7 @@ pub struct Config {
     pub always_on_top: bool,
     pub nav_collapsed: bool,
     pub start_minimized: bool,
+    pub ctrl_shift_esc_hook: bool,
     pub run_as_admin: bool,
     pub startup_privilege: StartupPrivilege,
     pub group_processes_by_app: bool,
@@ -169,6 +170,7 @@ impl Default for Config {
             always_on_top: false,
             nav_collapsed: false,
             start_minimized: false,
+            ctrl_shift_esc_hook: true,
             run_as_admin: false,
             startup_privilege: StartupPrivilege::Elevated,
             group_processes_by_app: false,
@@ -313,6 +315,8 @@ mod tests {
         let cfg = Config::default();
         assert!(cfg.close_to_tray);
         assert!(cfg.use_mica);
+        assert!(cfg.ctrl_shift_esc_hook);
+        assert!(!cfg.start_minimized);
         assert_eq!(cfg.startup_privilege, StartupPrivilege::Elevated);
         assert_eq!(cfg.theme_preset, ThemePreset::WindowsSystem);
         assert_eq!(cfg.refresh_interval_ms, 1000);
@@ -351,6 +355,8 @@ mod tests {
             custom_light: 72.0,
             use_mica: false,
             close_to_tray: false,
+            start_minimized: true,
+            ctrl_shift_esc_hook: false,
             startup_privilege: StartupPrivilege::Standard,
             default_tab: ActiveTab::Performance,
             previous_ifeo_debugger: Some(r"C:\Tools\procexp.exe".into()),
@@ -364,6 +370,8 @@ mod tests {
         assert!((loaded.custom_hue - 265.5).abs() < 0.01);
         assert!(!loaded.use_mica);
         assert!(!loaded.close_to_tray);
+        assert!(loaded.start_minimized);
+        assert!(!loaded.ctrl_shift_esc_hook);
         assert_eq!(loaded.startup_privilege, StartupPrivilege::Standard);
         assert_eq!(loaded.default_tab, ActiveTab::Performance);
         assert_eq!(

@@ -76,6 +76,10 @@ export struct PerfData {
     net-line: string,
     net-fill: string,
 
+    // Chart viewport dimensions (synchronized with Sparkline for full-width rendering)
+    chart-w: float,
+    chart-h: float,
+
     // Sensor backend status
     sensor-status-text: string,
 }
@@ -189,6 +193,8 @@ component StatTile inherits FluentCard {
 export component PerformancePage inherits Rectangle {
     in property <PerfData> data;
     in-out property <int> selected-device: 0; // 0=CPU,1=Mem,2=GPU0,3=GPU1,4=Disk,5=Net
+
+    callback chart-resized(float, float);
 
     background: transparent;
 
@@ -321,6 +327,11 @@ export component PerformancePage inherits Rectangle {
             Sparkline {
                 vertical-stretch: 1;
                 min-height: 155px;
+                chart-w: root.data.chart-w;
+                chart-h: root.data.chart-h;
+                max-label: root.selected-device == 5 ? "100 Mbps" : "100%";
+                min-label: root.selected-device == 5 ? "0" : "0%";
+                span-label: "60 seconds";
                 line-path: root.selected-device == 0 ? root.data.cpu-line
                     : root.selected-device == 1 ? root.data.mem-line
                     : root.selected-device == 2 ? root.data.gpu0-line
@@ -333,6 +344,7 @@ export component PerformancePage inherits Rectangle {
                     : root.selected-device == 3 ? root.data.gpu1-fill
                     : root.selected-device == 4 ? root.data.disk-fill
                     : root.data.net-fill;
+                viewport-resized(w, h) => { root.chart-resized(w, h); }
             }
 
             // CPU Metrics

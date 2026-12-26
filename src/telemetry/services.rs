@@ -35,9 +35,50 @@ impl ServiceFilter {
     }
 }
 
-pub fn filter_services(rows: &[ServiceEntry], query: &str, state_filter: ServiceFilter) -> Vec<ServiceEntry> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceSortColumn {
+    DisplayName,
+    ServiceName,
+    Status,
+    StartupType,
+    Pid,
+}
+
+impl ServiceSortColumn {
+    pub fn from_index(idx: i32) -> Option<Self> {
+        match idx {
+            0 => Some(ServiceSortColumn::DisplayName),
+            1 => Some(ServiceSortColumn::ServiceName),
+            2 => Some(ServiceSortColumn::Status),
+            3 => Some(ServiceSortColumn::StartupType),
+            4 => Some(ServiceSortColumn::Pid),
+            _ => None,
+        }
+    }
+}
+
+fn status_rank(s: &ServiceEntry) -> u8 {
+    if s.is_running {
+        3
+    } else if s.status.eq_ignore_ascii_case("paused") {
+        1
+    } else if s.status.eq_ignore_ascii_case("stopped") || s.status.eq_ignore_ascii_case("unknown") {
+        0
+    } else {
+        2
+    }
+}
+
+pub fn filter_and_sort_services(
+    rows: &[ServiceEntry],
+    query: &str,
+    state_filter: ServiceFilter,
+    sort_col: Option<ServiceSortColumn>,
+    sort_desc: bool,
+) -> Vec<ServiceEntry> {
     let q = query.trim().to_ascii_lowercase();
-    rows.iter()
+    let mut out: Vec<ServiceEntry> = rows
+        .iter()
         .filter(|s| {
             let state_ok = match state_filter {
                 ServiceFilter::All => true,
@@ -53,10 +94,76 @@ pub fn filter_services(rows: &[ServiceEntry], query: &str, state_filter: Service
                 s.name.to_ascii_lowercase().contains(&q)
                     || s.display_name.to_ascii_lowercase().contains(&q)
                     || s.status.to_ascii_lowercase().contains(&q)
+                    || s.startup_type.to_ascii_lowercase().contains(&q)
             }
         })
         .cloned()
-        .collect()
+        .collect();
+
+    out.sort_by(|a, b| {
+        let disp_cmp = || {
+            a.display_name
+                .to_ascii_lowercase()
+                .cmp(&b.display_name.to_ascii_lowercase())
+        };
+        let Some(col) = sort_col else {
+            return disp_cmp();
+        };
+        match col {
+            ServiceSortColumn::DisplayName => {
+                if sort_desc {
+                    disp_cmp().reverse()
+                } else {
+                    disp_cmp()
+                }
+            }
+            ServiceSortColumn::ServiceName => {
+                let ord = a
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+                    .then_with(disp_cmp);
+                if sort_desc { ord.reverse() } else { ord }
+            }
+            ServiceSortColumn::Status => {
+                if sort_desc {
+                    status_rank(b).cmp(&status_rank(a)).then_with(disp_cmp)
+                } else {
+                    status_rank(a).cmp(&status_rank(b)).then_with(disp_cmp)
+                }
+            }
+            ServiceSortColumn::StartupType => {
+                let ord = a
+                    .startup_type
+                    .to_ascii_lowercase()
+                    .cmp(&b.startup_type.to_ascii_lowercase())
+                    .then_with(disp_cmp);
+                if sort_desc { ord.reverse() } else { ord }
+            }
+            ServiceSortColumn::Pid => {
+                // Keep active PIDs above inactive (PID == 0 / "—") in both Asc and Desc.
+                match (a.pid > 0, b.pid > 0) {
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    (false, false) => disp_cmp(),
+                    (true, true) => {
+                        if sort_desc {
+                            b.pid.cmp(&a.pid).then_with(disp_cmp)
+                        } else {
+                            a.pid.cmp(&b.pid).then_with(disp_cmp)
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    out
+}
+
+#[cfg(test)]
+pub fn filter_services(rows: &[ServiceEntry], query: &str, state_filter: ServiceFilter) -> Vec<ServiceEntry> {
+    filter_and_sort_services(rows, query, state_filter, None, false)
 }
 
 #[cfg(windows)]
@@ -364,5 +471,35 @@ mod tests {
         assert_eq!(filter_services(&rows, "", ServiceFilter::Running).len(), 1);
         assert_eq!(filter_services(&rows, "", ServiceFilter::Stopped).len(), 1);
         assert_eq!(filter_services(&rows, "", ServiceFilter::All).len(), 2);
+
+        // Status desc puts Running first; asc puts Stopped first.
+        let running_first = filter_and_sort_services(
+            &rows,
+            "",
+            ServiceFilter::All,
+            Some(ServiceSortColumn::Status),
+            true,
+        );
+        assert_eq!(running_first[0].name, "Spooler");
+
+        let stopped_first = filter_and_sort_services(
+            &rows,
+            "",
+            ServiceFilter::All,
+            Some(ServiceSortColumn::Status),
+            false,
+        );
+        assert_eq!(stopped_first[0].name, "wuauserv");
+
+        // PID asc still keeps active PIDs before inactive (0).
+        let by_pid = filter_and_sort_services(
+            &rows,
+            "",
+            ServiceFilter::All,
+            Some(ServiceSortColumn::Pid),
+            false,
+        );
+        assert_eq!(by_pid[0].pid, 1200);
+        assert_eq!(by_pid[1].pid, 0);
     }
 }

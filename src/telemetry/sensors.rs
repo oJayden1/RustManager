@@ -21,38 +21,50 @@ impl RingHistory {
         self.samples.push_back(value.clamp(0.0, 100.0));
     }
 
-    #[cfg(test)]
-    pub fn as_slice_vec(&self) -> Vec<f32> {
+    pub fn samples(&self) -> Vec<f32> {
         self.samples.iter().copied().collect()
     }
 
-    /// Generates a normalized SVG path (viewBox 0..100 x 0..100) for Slint `Path`.
-    pub fn to_svg_line_path(&self) -> String {
-        use std::fmt::Write;
-        let len = self.samples.len();
-        if len < 2 {
-            return "M 0 100 L 100 100".to_string();
-        }
-        let mut s = String::with_capacity(len * 14);
-        let denom = (len - 1) as f32;
-        for (i, &val) in self.samples.iter().enumerate() {
-            let x = (i as f32 / denom) * 100.0;
-            let y = 100.0 - val.clamp(0.0, 100.0);
-            if i == 0 {
-                let _ = write!(s, "M {x:.1} {y:.1}");
-            } else {
-                let _ = write!(s, " L {x:.1} {y:.1}");
-            }
-        }
-        s
+    #[cfg(test)]
+    pub fn as_slice_vec(&self) -> Vec<f32> {
+        self.samples()
+    }
+}
+
+/// Builds `(line_path, fill_path)` spanning the full `[0..width]` x `[0..height]` chart area.
+/// Using the viewport's exact logical `(width, height)` prevents Slint `Path` from letterboxing
+/// the graph into a centered `1:1` square.
+pub fn build_svg_paths(samples: &[f32], width: f32, height: f32) -> (String, String) {
+    use std::fmt::Write;
+    let w = width.max(10.0);
+    let h = height.max(10.0);
+    let len = samples.len();
+    if len < 2 {
+        let line = format!("M 0.0 {h:.1} L {w:.1} {h:.1}");
+        let fill = format!("{line} L {w:.1} {h:.1} L 0.0 {h:.1} Z");
+        return (line, fill);
     }
 
-    /// Closed SVG path extending down to y=100 for subtle translucent area fills.
-    pub fn to_svg_fill_path(&self) -> String {
-        let mut line = self.to_svg_line_path();
-        line.push_str(" L 100 100 L 0 100 Z");
-        line
+    // Small vertical inset keeps the 0% and 100% strokes crisp without clipping against borders.
+    let pad = 1.5f32.min(h * 0.05);
+    let usable_h = (h - pad * 2.0).max(1.0);
+    let denom = (len - 1) as f32;
+    let mut line = String::with_capacity(len * 16);
+    for (i, &val) in samples.iter().enumerate() {
+        let x = (i as f32 / denom) * w;
+        let pct = val.clamp(0.0, 100.0) / 100.0;
+        let y = (h - pad) - pct * usable_h;
+        if i == 0 {
+            let _ = write!(line, "M {x:.1} {y:.1}");
+        } else {
+            let _ = write!(line, " L {x:.1} {y:.1}");
+        }
     }
+
+    let mut fill = String::with_capacity(line.len() + 36);
+    fill.push_str(&line);
+    let _ = write!(fill, " L {w:.1} {h:.1} L 0.0 {h:.1} Z");
+    (line, fill)
 }
 
 #[derive(Debug, Clone)]
@@ -115,8 +127,7 @@ pub struct PerfSnapshot {
     pub threads_count: usize,
     pub handles_count: usize,
     pub uptime_secs: u64,
-    pub cpu_history_line: String,
-    pub cpu_history_fill: String,
+    pub cpu_samples: Vec<f32>,
 
     // Memory
     pub mem_used_bytes: u64,
@@ -126,32 +137,27 @@ pub struct PerfSnapshot {
     pub mem_commit_total_bytes: u64,
     pub mem_speed_mts: Option<u32>,
     pub mem_util_pct: f32,
-    pub mem_history_line: String,
-    pub mem_history_fill: String,
+    pub mem_samples: Vec<f32>,
 
     // Dual-GPU separated cleanly (GPU 0 = integrated / primary, GPU 1 = discrete when present)
     pub gpu0: GpuSnapshot,
-    pub gpu0_history_line: String,
-    pub gpu0_history_fill: String,
+    pub gpu0_samples: Vec<f32>,
     pub gpu1: Option<GpuSnapshot>,
-    pub gpu1_history_line: String,
-    pub gpu1_history_fill: String,
+    pub gpu1_samples: Vec<f32>,
 
     // Disk + NVMe temperatures
     pub disk_active_pct: f32,
     pub disk_read_bps: u64,
     pub disk_write_bps: u64,
     pub drive_temps: Vec<DriveTemp>,
-    pub disk_history_line: String,
-    pub disk_history_fill: String,
+    pub disk_samples: Vec<f32>,
 
     // Network
     pub net_adapter_name: String,
     pub net_ip_v4: String,
     pub net_recv_bps: u64,
     pub net_send_bps: u64,
-    pub net_history_line: String,
-    pub net_history_fill: String,
+    pub net_samples: Vec<f32>,
 
     // Sensor backend diagnostics
     pub pawnio_detected: bool,
@@ -1803,8 +1809,7 @@ impl SensorCollector {
             threads_count,
             handles_count,
             uptime_secs,
-            cpu_history_line: self.cpu_hist.to_svg_line_path(),
-            cpu_history_fill: self.cpu_hist.to_svg_fill_path(),
+            cpu_samples: self.cpu_hist.samples(),
 
             mem_used_bytes: mem_used,
             mem_total_bytes: mem_total,
@@ -1813,29 +1818,24 @@ impl SensorCollector {
             mem_commit_total_bytes: commit_total,
             mem_speed_mts: self.mem_speed_mts,
             mem_util_pct: mem_pct,
-            mem_history_line: self.mem_hist.to_svg_line_path(),
-            mem_history_fill: self.mem_hist.to_svg_fill_path(),
+            mem_samples: self.mem_hist.samples(),
 
             gpu0,
-            gpu0_history_line: self.gpu0_hist.to_svg_line_path(),
-            gpu0_history_fill: self.gpu0_hist.to_svg_fill_path(),
+            gpu0_samples: self.gpu0_hist.samples(),
             gpu1,
-            gpu1_history_line: self.gpu1_hist.to_svg_line_path(),
-            gpu1_history_fill: self.gpu1_hist.to_svg_fill_path(),
+            gpu1_samples: self.gpu1_hist.samples(),
 
             disk_active_pct: disk_pct,
             disk_read_bps: disk_read,
             disk_write_bps: disk_write,
             drive_temps,
-            disk_history_line: self.disk_hist.to_svg_line_path(),
-            disk_history_fill: self.disk_hist.to_svg_fill_path(),
+            disk_samples: self.disk_hist.samples(),
 
             net_adapter_name: self.net_adapter_name.clone(),
             net_ip_v4: self.net_ip_v4.clone(),
             net_recv_bps: net_recv,
             net_send_bps: net_send,
-            net_history_line: self.net_hist.to_svg_line_path(),
-            net_history_fill: self.net_hist.to_svg_fill_path(),
+            net_samples: self.net_hist.samples(),
 
             pawnio_detected: self.pawnio_detected,
             hwinfo_active,
@@ -1992,11 +1992,10 @@ mod tests {
             rh.push((i % 100) as f32);
         }
         assert_eq!(rh.as_slice_vec().len(), HISTORY_LEN);
-        let line = rh.to_svg_line_path();
+        let (line, fill) = build_svg_paths(&rh.samples(), 800.0, 240.0);
         assert!(line.starts_with("M 0.0 "));
-        assert!(line.contains(" L 100.0 "));
-        let fill = rh.to_svg_fill_path();
-        assert!(fill.ends_with("L 100 100 L 0 100 Z"));
+        assert!(line.contains(" L 800.0 "));
+        assert!(fill.ends_with("L 800.0 240.0 L 0.0 240.0 Z"));
     }
 
     #[test]
