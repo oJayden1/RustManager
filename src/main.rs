@@ -6,6 +6,8 @@ mod config;
 mod platform;
 mod telemetry;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,7 +15,10 @@ use std::time::Duration;
 use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::window::WindowAttributes;
 use slint::winit_030::{EventResult, WinitWindowAccessor};
-use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
+use slint::{
+    CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer,
+    VecModel,
+};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -21,6 +26,7 @@ use crate::app_info::{protected_install_path, APP_NAME, APP_VERSION};
 use crate::cli::{should_relaunch_elevated, CliArgs};
 use crate::config::{ActiveTab, Config, StartupPrivilege, ThemeMode, ThemePreset};
 use crate::platform::hotkey::HotkeyHook;
+use crate::platform::icons::RawIcon;
 use crate::platform::integration::{self, IfeoStatus};
 use crate::platform::single_instance::{InstanceAcquisition, IpcCommand, PrimaryInstance};
 use crate::platform::win32_style;
@@ -448,8 +454,36 @@ fn sync_model_rc<T: Clone + 'static>(model_rc: &ModelRc<T>, next: Vec<T>) {
 }
 
 thread_local! {
-    static AOT_MENU_ITEM: std::cell::RefCell<Option<CheckMenuItem>> = const { std::cell::RefCell::new(None) };
-    static TRAY_ICON: std::cell::RefCell<Option<TrayIcon>> = const { std::cell::RefCell::new(None) };
+    static AOT_MENU_ITEM: RefCell<Option<CheckMenuItem>> = const { RefCell::new(None) };
+    static TRAY_ICON: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+    static UI_ICON_CACHE: RefCell<HashMap<String, Image>> = RefCell::new(HashMap::new());
+}
+
+fn resolve_ui_icon(exe_path: &str, raw: Option<&RawIcon>) -> (Image, bool) {
+    let Some(raw) = raw else {
+        return (Image::default(), false);
+    };
+    let key = exe_path.to_ascii_lowercase();
+    UI_ICON_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(img) = map.get(&key) {
+            return (img.clone(), true);
+        }
+        let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&raw.rgba, raw.width, raw.height);
+        let img = Image::from_rgba8(buf);
+        if !key.is_empty() {
+            map.insert(key, img.clone());
+        }
+        (img, true)
+    })
+}
+
+fn clear_ui_icon_cache() {
+    UI_ICON_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        map.clear();
+        map.shrink_to_fit();
+    });
 }
 
 fn show_window(
@@ -471,6 +505,7 @@ fn show_window(
 
 fn hide_window(ui: &AppWindow, worker: &TelemetryWorker) {
     worker.send(WorkerCommand::SetVisible(false));
+    clear_ui_icon_cache();
     let _ = ui.hide();
     win32_style::trim_working_set();
 }
@@ -624,21 +659,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(procs) = snapshot.processes {
                         let mapped: Vec<ProcessRowData> = procs
                             .into_iter()
-                            .map(|p| ProcessRowData {
-                                pid: p.pid as i32,
-                                name: p.name.into(),
-                                status: p.status.into(),
-                                cpu_text: format!("{:.1}%", p.cpu_pct).into(),
-                                mem_text: format_bytes(p.memory_bytes).into(),
-                                disk_text: format_rate(p.disk_bps).into(),
-                                gpu_text: if p.gpu_pct >= 0.1 {
-                                    format!("{:.1}%", p.gpu_pct).into()
-                                } else {
-                                    "0%".into()
-                                },
-                                exe_path: p.exe_path.into(),
-                                cpu_high: p.cpu_pct >= 5.0,
-                                group_count: p.group_count as i32,
+                            .map(|p| {
+                                let (icon, has_icon) =
+                                    resolve_ui_icon(&p.exe_path, p.icon.as_deref());
+                                ProcessRowData {
+                                    pid: p.pid as i32,
+                                    name: p.name.into(),
+                                    status: p.status.into(),
+                                    efficiency_mode: p.efficiency_mode,
+                                    is_suspended: p.is_suspended,
+                                    cpu_text: format!("{:.1}%", p.cpu_pct).into(),
+                                    mem_text: format_bytes(p.memory_bytes).into(),
+                                    disk_text: format_rate(p.disk_bps).into(),
+                                    gpu_text: if p.gpu_pct >= 0.1 {
+                                        format!("{:.1}%", p.gpu_pct).into()
+                                    } else {
+                                        "0%".into()
+                                    },
+                                    exe_path: p.exe_path.into(),
+                                    icon,
+                                    has_icon,
+                                    cpu_high: p.cpu_pct >= 5.0,
+                                    group_count: p.group_count as i32,
+                                }
                             })
                             .collect();
                         sync_model_rc(&ui.get_process_rows(), mapped);
@@ -897,15 +940,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 let mapped: Vec<StartupRowData> = filtered
                     .into_iter()
-                    .map(|(orig_idx, e)| StartupRowData {
-                        index: orig_idx as i32,
-                        name: e.name.into(),
-                        publisher: e.publisher.into(),
-                        command: e.command.into(),
-                        exe_path: e.exe_path.into(),
-                        source_label: e.source_label.into(),
-                        enabled: e.enabled,
-                        requires_admin: e.requires_admin,
+                    .map(|(orig_idx, e)| {
+                        let (icon, has_icon) = resolve_ui_icon(&e.exe_path, e.icon.as_deref());
+                        StartupRowData {
+                            index: orig_idx as i32,
+                            name: e.name.into(),
+                            publisher: e.publisher.into(),
+                            command: e.command.into(),
+                            exe_path: e.exe_path.into(),
+                            source_label: e.source_label.into(),
+                            enabled: e.enabled,
+                            requires_admin: e.requires_admin,
+                            icon,
+                            has_icon,
+                        }
                     })
                     .collect();
                 ui.set_startup_total_count(entries.len() as i32);
@@ -932,15 +980,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let filtered = startup::filter_and_sort_startup(&entries, &q, sf, sc, sd);
                         let mapped: Vec<StartupRowData> = filtered
                             .into_iter()
-                            .map(|(orig_idx, e)| StartupRowData {
-                                index: orig_idx as i32,
-                                name: e.name.into(),
-                                publisher: e.publisher.into(),
-                                command: e.command.into(),
-                                exe_path: e.exe_path.into(),
-                                source_label: e.source_label.into(),
-                                enabled: e.enabled,
-                                requires_admin: e.requires_admin,
+                            .map(|(orig_idx, e)| {
+                                let (icon, has_icon) =
+                                    resolve_ui_icon(&e.exe_path, e.icon.as_deref());
+                                StartupRowData {
+                                    index: orig_idx as i32,
+                                    name: e.name.into(),
+                                    publisher: e.publisher.into(),
+                                    command: e.command.into(),
+                                    exe_path: e.exe_path.into(),
+                                    source_label: e.source_label.into(),
+                                    enabled: e.enabled,
+                                    requires_admin: e.requires_admin,
+                                    icon,
+                                    has_icon,
+                                }
                             })
                             .collect();
                         ui.set_startup_total_count(total as i32);
@@ -1221,6 +1275,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
             });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let worker_c = Arc::clone(&worker);
+        ui.on_process_toggle_efficiency_mode(move |pid, enable| {
+            let res = processes::set_efficiency_mode(pid as u32, enable);
+            if let Some(ui) = weak.upgrade() {
+                match res {
+                    Ok(()) => {
+                        ui.set_process_status_error(false);
+                        ui.set_process_status(
+                            format!(
+                                "{} Efficiency mode for PID {pid}.",
+                                if enable { "Enabled" } else { "Disabled" }
+                            )
+                            .into(),
+                        );
+                        worker_c.send(WorkerCommand::RefreshOnce);
+                    }
+                    Err(msg) => {
+                        ui.set_process_status_error(true);
+                        ui.set_process_status(msg.into());
+                    }
+                }
+            }
         });
     }
     {

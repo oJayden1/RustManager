@@ -11,6 +11,8 @@ export struct StartupRowData {
     source-label: string,
     enabled: bool,
     requires-admin: bool,
+    icon: image,
+    has-icon: bool,
 }
 
 component StartupFilterChip inherits Rectangle {
@@ -316,15 +318,43 @@ export component StartupPage inherits Rectangle {
                             padding-right: 14px;
                             spacing: 8px;
 
-                            Text {
+                            HorizontalLayout {
                                 width: 146px;
-                                text: row.name;
-                                font-family: Theme.font-ui;
-                                font-size: 12.5px;
-                                font-weight: 500;
-                                color: row.enabled ? Theme.text-primary : Theme.text-muted;
-                                overflow: elide;
-                                vertical-alignment: center;
+                                spacing: 8px;
+
+                                Rectangle {
+                                    width: 16px;
+                                    height: 16px;
+                                    y: (parent.height - self.height) / 2;
+                                    background: transparent;
+
+                                    if row.has-icon : Image {
+                                        width: 16px;
+                                        height: 16px;
+                                        source: row.icon;
+                                        image-fit: contain;
+                                    }
+
+                                    if !row.has-icon : Text {
+                                        text: "\u{E756}";
+                                        font-family: Theme.font-icon;
+                                        font-size: 13px;
+                                        color: Theme.text-muted;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: row.name;
+                                    font-family: Theme.font-ui;
+                                    font-size: 12.5px;
+                                    font-weight: 500;
+                                    color: row.enabled ? Theme.text-primary : Theme.text-muted;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
                             }
 
                             Text {

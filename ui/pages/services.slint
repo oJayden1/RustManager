@@ -305,14 +305,29 @@ export component ServicesPage inherits Rectangle {
                             padding-right: 20px;
                             spacing: 6px;
 
-                            Text {
+                            HorizontalLayout {
                                 horizontal-stretch: 1;
-                                text: row.display-name;
-                                font-family: Theme.font-ui;
-                                font-size: 12.5px;
-                                color: Theme.text-primary;
-                                overflow: elide;
-                                vertical-alignment: center;
+                                spacing: 8px;
+
+                                Text {
+                                    width: 16px;
+                                    text: "\u{E713}";
+                                    font-family: Theme.font-icon;
+                                    font-size: 13px;
+                                    color: row.is-running ? Theme.status-good : Theme.text-muted;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: row.display-name;
+                                    font-family: Theme.font-ui;
+                                    font-size: 12.5px;
+                                    color: Theme.text-primary;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
                             }
                             Text {
                                 width: 142px;

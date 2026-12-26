@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
+use std::sync::Arc;
 use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
+
+use crate::platform::icons::{extract_small_icon, RawIcon};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessSortColumn {
@@ -63,11 +66,14 @@ pub struct ProcessEntry {
     pub pid: u32,
     pub name: String,
     pub status: String,
+    pub efficiency_mode: bool,
+    pub is_suspended: bool,
     pub cpu_pct: f32,
     pub memory_bytes: u64,
     pub disk_bps: u64,
     pub gpu_pct: f32,
     pub exe_path: String,
+    pub icon: Option<Arc<RawIcon>>,
     pub group_count: usize,
 }
 
@@ -75,6 +81,8 @@ pub struct ProcessCollector {
     logical_cpus: f32,
     /// Cache executable paths keyed by (pid, start_time) to avoid repeated disk lookups.
     path_cache: HashMap<(u32, u64), String>,
+    /// Cache extracted small RGBA icons keyed by lowercase executable path.
+    icon_cache: HashMap<String, Option<Arc<RawIcon>>>,
 }
 
 impl ProcessCollector {
@@ -84,12 +92,28 @@ impl ProcessCollector {
         Self {
             logical_cpus,
             path_cache: HashMap::with_capacity(256),
+            icon_cache: HashMap::with_capacity(128),
         }
     }
 
     pub fn trim_caches(&mut self) {
         self.path_cache.clear();
         self.path_cache.shrink_to_fit();
+        self.icon_cache.clear();
+        self.icon_cache.shrink_to_fit();
+    }
+
+    fn cached_icon(&mut self, exe_path: &str) -> Option<Arc<RawIcon>> {
+        if exe_path.is_empty() {
+            return None;
+        }
+        let key = exe_path.to_ascii_lowercase();
+        if let Some(cached) = self.icon_cache.get(&key) {
+            return cached.clone();
+        }
+        let extracted = extract_small_icon(exe_path).map(Arc::new);
+        self.icon_cache.insert(key, extracted.clone());
+        extracted
     }
 
     pub fn refresh(&mut self, sys: &mut System, gpu_by_pid: &HashMap<u32, f32>) -> Vec<ProcessEntry> {
@@ -102,6 +126,7 @@ impl ProcessCollector {
                 .with_disk_usage(),
         );
 
+        let suspended_pids = query_suspended_pids();
         let mut rows = Vec::with_capacity(sys.processes().len());
         let mut live_keys = HashSet::with_capacity(sys.processes().len());
 
@@ -122,26 +147,41 @@ impl ProcessCollector {
             };
             live_keys.insert(key);
 
+            let icon = self.cached_icon(&exe_path);
+            let is_suspended =
+                suspended_pids.contains(&pid_u32) || matches!(proc_.status(), ProcessStatus::Stop);
+            let efficiency_mode = if pid_u32 > 4 {
+                query_efficiency_mode(pid_u32)
+            } else {
+                false
+            };
+
             let disk = proc_.disk_usage();
             let disk_bps = disk.read_bytes.saturating_add(disk.written_bytes);
-            let status = match proc_.status() {
-                ProcessStatus::Stop => "Suspended",
-                ProcessStatus::Idle => "Idle",
-                ProcessStatus::Sleep => "Running",
-                ProcessStatus::Run => "Running",
-                ProcessStatus::Zombie => "Terminating",
-                _ => "Running",
+            let status = if is_suspended {
+                "Suspended"
+            } else if efficiency_mode {
+                "Efficiency"
+            } else {
+                match proc_.status() {
+                    ProcessStatus::Idle => "Idle",
+                    ProcessStatus::Zombie => "Terminating",
+                    _ => "Running",
+                }
             };
 
             rows.push(ProcessEntry {
                 pid: pid_u32,
                 name: proc_.name().to_string_lossy().into_owned(),
                 status: status.into(),
+                efficiency_mode,
+                is_suspended,
                 cpu_pct: (proc_.cpu_usage() / self.logical_cpus).clamp(0.0, 100.0),
                 memory_bytes: proc_.memory(),
                 disk_bps,
                 gpu_pct: gpu_by_pid.get(&pid_u32).copied().unwrap_or(0.0),
                 exe_path,
+                icon,
                 group_count: 1,
             });
         }
@@ -161,8 +201,20 @@ pub fn group_by_app(rows: &[ProcessEntry]) -> Vec<ProcessEntry> {
             agg.disk_bps = agg.disk_bps.saturating_add(r.disk_bps);
             agg.gpu_pct = (agg.gpu_pct + r.gpu_pct).min(100.0);
             agg.group_count += 1;
+            agg.efficiency_mode |= r.efficiency_mode;
+            agg.is_suspended &= r.is_suspended;
+            agg.status = if agg.is_suspended {
+                "Suspended".into()
+            } else if agg.efficiency_mode {
+                "Efficiency".into()
+            } else {
+                "Running".into()
+            };
             if agg.exe_path.is_empty() && !r.exe_path.is_empty() {
                 agg.exe_path = r.exe_path.clone();
+            }
+            if agg.icon.is_none() && r.icon.is_some() {
+                agg.icon = r.icon.clone();
             }
             if r.memory_bytes > 0 && agg.pid == 0 {
                 agg.pid = r.pid;
@@ -172,6 +224,18 @@ pub fn group_by_app(rows: &[ProcessEntry]) -> Vec<ProcessEntry> {
         }
     }
     map.into_values().collect()
+}
+
+fn process_status_rank(p: &ProcessEntry) -> u8 {
+    if p.is_suspended {
+        0
+    } else if p.efficiency_mode {
+        1
+    } else if p.status.eq_ignore_ascii_case("running") {
+        2
+    } else {
+        3
+    }
 }
 
 pub fn filter_and_sort(
@@ -197,6 +261,7 @@ pub fn filter_and_sort(
             } else {
                 r.name.to_ascii_lowercase().contains(&q)
                     || r.pid.to_string().contains(&q)
+                    || r.status.to_ascii_lowercase().contains(&q)
                     || r.exe_path.to_ascii_lowercase().contains(&q)
             }
         })
@@ -217,9 +282,8 @@ pub fn filter_and_sort(
                 .cmp(&b.name.to_ascii_lowercase())
                 .then_with(|| a.pid.cmp(&b.pid)),
             ProcessSortColumn::Pid => a.pid.cmp(&b.pid),
-            ProcessSortColumn::Status => a
-                .status
-                .cmp(&b.status)
+            ProcessSortColumn::Status => process_status_rank(a)
+                .cmp(&process_status_rank(b))
                 .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
             ProcessSortColumn::Cpu => a
                 .cpu_pct
@@ -316,6 +380,217 @@ fn query_process_path(pid: u32) -> String {
 #[cfg(not(windows))]
 fn query_process_path(_pid: u32) -> String {
     String::new()
+}
+
+/// Detects Windows 11 Efficiency Mode (EcoQoS) via `GetProcessInformation(ProcessPowerThrottling)`.
+#[cfg(windows)]
+fn query_efficiency_mode(pid: u32) -> bool {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetProcessInformation, OpenProcess, ProcessPowerThrottling,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: 0,
+            StateMask: 0,
+        };
+        let ok = GetProcessInformation(
+            handle,
+            ProcessPowerThrottling,
+            &mut state as *mut PROCESS_POWER_THROTTLING_STATE as *mut c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        ok && (state.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) != 0
+            && (state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn query_efficiency_mode(_pid: u32) -> bool {
+    false
+}
+
+/// Queries `NtQuerySystemInformation(SystemProcessInformation)` once per refresh (< 1 ms)
+/// to find every PID whose threads are all in `StateWait (5)` + `WaitReason::Suspended (5)`,
+/// matching Windows 11 Task Manager's Suspended/Sleeping UWP process detection.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn query_suspended_pids() -> HashSet<u32> {
+    use std::ffi::c_void;
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
+    const PROC_HEADER_SIZE: usize = 0x100;
+    const THREAD_ENTRY_SIZE: usize = 0x50;
+    const THREAD_STATE_WAITING: u32 = 5;
+    const WAIT_REASON_SUSPENDED: u32 = 5;
+
+    let mut suspended = HashSet::new();
+    unsafe {
+        let Ok(ntdll) = GetModuleHandleW(w!("ntdll.dll")) else {
+            return suspended;
+        };
+        let Some(addr) = GetProcAddress(ntdll, s!("NtQuerySystemInformation")) else {
+            return suspended;
+        };
+        let nt_query: extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32 =
+            std::mem::transmute(addr);
+
+        let mut buf_size: u32 = 512 * 1024;
+        let mut buf = vec![0u8; buf_size as usize];
+        for _ in 0..4 {
+            let mut needed = 0u32;
+            let status = nt_query(
+                SYSTEM_PROCESS_INFORMATION,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+                &mut needed,
+            );
+            if status == 0 {
+                break;
+            } else if status == STATUS_INFO_LENGTH_MISMATCH {
+                buf_size = needed.max(buf_size.saturating_mul(2)).min(32 * 1024 * 1024);
+                buf.resize(buf_size as usize, 0);
+            } else {
+                return suspended;
+            }
+        }
+
+        let mut offset = 0usize;
+        while offset + PROC_HEADER_SIZE <= buf.len() {
+            let next_delta = u32::from_le_bytes(
+                buf[offset..offset + 4].try_into().unwrap_or([0; 4]),
+            ) as usize;
+            let num_threads = u32::from_le_bytes(
+                buf[offset + 4..offset + 8].try_into().unwrap_or([0; 4]),
+            ) as usize;
+            let pid = usize::from_le_bytes(
+                buf[offset + 0x50..offset + 0x58]
+                    .try_into()
+                    .unwrap_or([0; 8]),
+            ) as u32;
+
+            let record_end = if next_delta == 0 {
+                buf.len()
+            } else {
+                (offset + next_delta).min(buf.len())
+            };
+
+            if pid > 4 && num_threads > 0 {
+                let threads_start = offset + PROC_HEADER_SIZE;
+                let threads_end = threads_start.saturating_add(num_threads * THREAD_ENTRY_SIZE);
+                if threads_end <= record_end {
+                    let mut all_suspended = true;
+                    for t in 0..num_threads {
+                        let base = threads_start + t * THREAD_ENTRY_SIZE;
+                        let state = u32::from_le_bytes(
+                            buf[base + 0x44..base + 0x48].try_into().unwrap_or([0; 4]),
+                        );
+                        let reason = u32::from_le_bytes(
+                            buf[base + 0x48..base + 0x4C].try_into().unwrap_or([0; 4]),
+                        );
+                        if state != THREAD_STATE_WAITING || reason != WAIT_REASON_SUSPENDED {
+                            all_suspended = false;
+                            break;
+                        }
+                    }
+                    if all_suspended {
+                        suspended.insert(pid);
+                    }
+                }
+            }
+
+            if next_delta == 0 {
+                break;
+            }
+            offset = offset.saturating_add(next_delta);
+        }
+    }
+    suspended
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+fn query_suspended_pids() -> HashSet<u32> {
+    HashSet::new()
+}
+
+/// Toggles Windows 11 Efficiency Mode (EcoQoS + Idle/Normal priority) on a process.
+pub fn set_efficiency_mode(pid: u32, enable: bool) -> Result<(), String> {
+    if pid <= 4 {
+        return Err("Cannot change Efficiency Mode on a critical system process.".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+        use windows::Win32::System::Threading::{
+            OpenProcess, SetPriorityClass, SetProcessInformation, ProcessPowerThrottling,
+            IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+            PROCESS_SET_INFORMATION,
+        };
+
+        unsafe {
+            let handle = OpenProcess(PROCESS_SET_INFORMATION, false, pid).map_err(|_| {
+                if GetLastError() == ERROR_ACCESS_DENIED {
+                    "Access denied. Run RustManager elevated to toggle Efficiency Mode on this process.".to_string()
+                } else {
+                    format!("Could not open process (PID {pid}).")
+                }
+            })?;
+
+            let state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                StateMask: if enable {
+                    PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                } else {
+                    0
+                },
+            };
+
+            let throttle_res = SetProcessInformation(
+                handle,
+                ProcessPowerThrottling,
+                &state as *const PROCESS_POWER_THROTTLING_STATE as *const c_void,
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+            // Match Windows 11 Task Manager: EcoQoS pairs with Idle priority when enabled,
+            // and restores Normal priority when disabled.
+            let _ = SetPriorityClass(
+                handle,
+                if enable {
+                    IDLE_PRIORITY_CLASS
+                } else {
+                    NORMAL_PRIORITY_CLASS
+                },
+            );
+            let _ = CloseHandle(handle);
+
+            throttle_res.map_err(|_| {
+                format!(
+                    "Failed to {} Efficiency Mode for PID {pid}.",
+                    if enable { "enable" } else { "disable" }
+                )
+            })
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enable;
+        Err("Efficiency Mode is Windows-only.".into())
+    }
 }
 
 pub fn terminate_process(pid: u32) -> Result<(), String> {
@@ -547,22 +822,32 @@ mod tests {
             pid,
             name: name.into(),
             status: "Running".into(),
+            efficiency_mode: false,
+            is_suspended: false,
             cpu_pct: cpu,
             memory_bytes: mem,
             disk_bps: 0,
             gpu_pct: gpu,
             exe_path: format!(r"C:\Apps\{name}"),
+            icon: None,
             group_count: 1,
         }
     }
 
     #[test]
     fn filters_sorts_and_groups_processes() {
+        let mut p1 = sample(10, "chrome.exe", 5.0, 800, 2.0);
+        p1.efficiency_mode = true;
+        p1.status = "Efficiency".into();
+        let mut p4 = sample(42, "explorer.exe", 2.0, 300, 1.0);
+        p4.is_suspended = true;
+        p4.status = "Suspended".into();
+
         let list = vec![
-            sample(10, "chrome.exe", 5.0, 800, 2.0),
+            p1,
             sample(11, "chrome.exe", 7.0, 400, 3.0),
             sample(25, "code.exe", 18.0, 1200, 0.5),
-            sample(42, "explorer.exe", 2.0, 300, 1.0),
+            p4,
         ];
 
         let grouped = filter_and_sort(&list, "", Some(ProcessSortColumn::Memory), true, true, 10);
@@ -570,11 +855,22 @@ mod tests {
         let chrome = grouped.iter().find(|p| p.name == "chrome.exe").unwrap();
         assert_eq!(chrome.group_count, 2);
         assert_eq!(chrome.memory_bytes, 1200);
+        assert!(chrome.efficiency_mode);
+        assert_eq!(chrome.status, "Efficiency");
         assert!((chrome.cpu_pct - 12.0).abs() < 0.01);
         assert!((chrome.gpu_pct - 5.0).abs() < 0.01);
 
         let by_gpu = filter_and_sort(&list, "", Some(ProcessSortColumn::Gpu), true, false, 10);
         assert_eq!(by_gpu[0].pid, 11);
+
+        // Status search and sorting group Suspended & Efficiency cleanly.
+        let eff_only = filter_and_sort(&list, "efficiency", None, false, false, 10);
+        assert_eq!(eff_only.len(), 1);
+        assert_eq!(eff_only[0].pid, 10);
+
+        let by_status = filter_and_sort(&list, "", Some(ProcessSortColumn::Status), false, false, 10);
+        assert_eq!(by_status[0].status, "Suspended");
+        assert_eq!(by_status[1].status, "Efficiency");
 
         // Normal (unsorted / 3rd click reset) falls back to alphabetical Name A->Z.
         let normal = filter_and_sort(&list, "", None, false, false, 10);
