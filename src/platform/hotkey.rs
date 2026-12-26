@@ -4,9 +4,9 @@ use std::sync::Arc;
 mod win_hook {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{mpsc, Mutex};
+    use std::sync::{mpsc, Mutex, OnceLock};
     use std::thread::JoinHandle;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::Instant;
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -20,13 +20,12 @@ mod win_hook {
     type TriggerCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
     static CALLBACK: Mutex<Option<TriggerCallback>> = Mutex::new(None);
-    static LAST_FIRE_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_FIRE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 
     fn now_ms() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
+        let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
+        epoch.elapsed().as_millis() as u64
     }
 
     fn key_down(vk: u16) -> bool {
@@ -49,7 +48,7 @@ mod win_hook {
                 {
                     let now = now_ms();
                     let prev = LAST_FIRE_MS.load(Ordering::Relaxed);
-                    if now.saturating_sub(prev) >= 150 {
+                    if prev == u64::MAX || now.saturating_sub(prev) >= 150 {
                         LAST_FIRE_MS.store(now, Ordering::Relaxed);
                         if let Ok(guard) = CALLBACK.try_lock() {
                             if let Some(cb) = guard.as_ref() {

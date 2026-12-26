@@ -541,8 +541,46 @@ mod win {
     }
 }
 
+/// Expands Windows `%VAR%` environment variables (such as `%LOCALAPPDATA%` in `REG_EXPAND_SZ`
+/// startup commands) using a supplied lookup function so it can be unit-tested deterministically.
+pub fn expand_env_vars_with<F>(raw: &str, lookup: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        if let Some(end) = after_start.find('%') {
+            let var_name = &after_start[..end];
+            if !var_name.is_empty() {
+                if let Some(val) = lookup(var_name) {
+                    out.push_str(&val);
+                    rest = &after_start[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+            rest = &after_start[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn expand_env_vars(raw: &str) -> String {
+    expand_env_vars_with(raw, |name| std::env::var(name).ok())
+}
+
 pub fn extract_exe_path(command: &str) -> String {
-    let (file, _) = crate::telemetry::processes::split_command_line(command);
+    let expanded = expand_env_vars(command);
+    let (file, _) = crate::telemetry::processes::split_command_line(&expanded);
     file.trim_matches('"').to_string()
 }
 
@@ -653,5 +691,20 @@ mod tests {
             filter_and_sort_startup(&rows, "", StartupFilter::All, Some(StartupSortColumn::Source), false);
         assert_eq!(by_source[0].1.source_label, "Registry (HKCU)");
         assert_eq!(by_source[2].1.source_label, "Startup Folder");
+    }
+
+    #[test]
+    fn expands_percent_env_vars_in_startup_commands() {
+        let expanded = expand_env_vars_with(
+            r#""%LOCALAPPDATA%\MyApp\app.exe" --tray %UNKNOWN%"#,
+            |k| match k {
+                "LOCALAPPDATA" => Some(r"C:\Users\Jay\AppData\Local".into()),
+                _ => None,
+            },
+        );
+        assert_eq!(
+            expanded,
+            r#""C:\Users\Jay\AppData\Local\MyApp\app.exe" --tray %UNKNOWN%"#
+        );
     }
 }

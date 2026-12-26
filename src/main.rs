@@ -107,7 +107,7 @@ fn load_tray_icon() -> Icon {
             return icon;
         }
     }
-    if let Ok(icon) = Icon::from_path(r"assets\icon.ico", None) {
+    if let Ok(icon) = Icon::from_path(r"Assets\icon.ico", None) {
         return icon;
     }
     // Last-resort 16x16 solid accent RGBA fallback so missing resource never panics.
@@ -434,15 +434,18 @@ fn perf_snapshot_to_slint(p: &PerfSnapshot, chart_w: f32, chart_h: f32) -> PerfD
     }
 }
 
-/// Updates an existing `ModelRc` backed by `VecModel` in-place so `ListView` keeps scroll position & selection.
-fn sync_model_rc<T: Clone + 'static>(model_rc: &ModelRc<T>, next: Vec<T>) {
+/// Updates an existing `ModelRc` backed by `VecModel` in-place so `ListView` keeps scroll position & selection,
+/// skipping unchanged rows to avoid redundant Slint re-bindings and repaints.
+fn sync_model_rc<T: Clone + PartialEq + 'static>(model_rc: &ModelRc<T>, next: Vec<T>) {
     if let Some(model) = model_rc.as_any().downcast_ref::<VecModel<T>>() {
         let cur_len = model.row_count();
         let new_len = next.len();
         let common = cur_len.min(new_len);
         for (i, item) in next.into_iter().enumerate() {
             if i < common {
-                model.set_row_data(i, item);
+                if model.row_data(i).as_ref() != Some(&item) {
+                    model.set_row_data(i, item);
+                }
             } else {
                 model.push(item);
             }
@@ -459,23 +462,31 @@ thread_local! {
     static UI_ICON_CACHE: RefCell<HashMap<String, Image>> = RefCell::new(HashMap::new());
 }
 
-fn resolve_ui_icon(exe_path: &str, raw: Option<&RawIcon>) -> (Image, bool) {
+fn resolve_ui_icon(icon_key: &str, raw: Option<&RawIcon>) -> (Image, bool) {
     let Some(raw) = raw else {
         return (Image::default(), false);
     };
-    let key = exe_path.to_ascii_lowercase();
     UI_ICON_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
-        if let Some(img) = map.get(&key) {
+        if let Some(img) = map.get(icon_key) {
             return (img.clone(), true);
         }
         let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&raw.rgba, raw.width, raw.height);
         let img = Image::from_rgba8(buf);
-        if !key.is_empty() {
-            map.insert(key, img.clone());
+        if !icon_key.is_empty() {
+            map.insert(icon_key.to_string(), img.clone());
         }
         (img, true)
     })
+}
+
+fn prune_ui_icon_cache(live_keys: &std::collections::HashSet<String>) {
+    UI_ICON_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() > 256 {
+            map.retain(|k, _| live_keys.contains(k));
+        }
+    });
 }
 
 fn clear_ui_icon_cache() {
@@ -657,11 +668,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     ui.set_process_total_count(snapshot.total_process_count as i32);
 
                     if let Some(procs) = snapshot.processes {
+                        let mut live_icon_keys = std::collections::HashSet::with_capacity(procs.len());
                         let mapped: Vec<ProcessRowData> = procs
                             .into_iter()
                             .map(|p| {
+                                if !p.icon_key.is_empty() {
+                                    live_icon_keys.insert(p.icon_key.clone());
+                                }
                                 let (icon, has_icon) =
-                                    resolve_ui_icon(&p.exe_path, p.icon.as_deref());
+                                    resolve_ui_icon(&p.icon_key, p.icon.as_deref());
                                 ProcessRowData {
                                     pid: p.pid as i32,
                                     name: p.name.into(),
@@ -684,6 +699,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             })
                             .collect();
+                        prune_ui_icon_cache(&live_icon_keys);
                         sync_model_rc(&ui.get_process_rows(), mapped);
                     }
 
@@ -941,7 +957,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mapped: Vec<StartupRowData> = filtered
                     .into_iter()
                     .map(|(orig_idx, e)| {
-                        let (icon, has_icon) = resolve_ui_icon(&e.exe_path, e.icon.as_deref());
+                        let icon_key = e.exe_path.to_ascii_lowercase();
+                        let (icon, has_icon) = resolve_ui_icon(&icon_key, e.icon.as_deref());
                         StartupRowData {
                             index: orig_idx as i32,
                             name: e.name.into(),
@@ -971,6 +988,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let cache_in = Arc::clone(&cache);
             let filter_in = Arc::clone(&filter);
             std::thread::spawn(move || {
+                let _com_sta = crate::platform::icons::ComStaGuard::new();
                 let entries = startup::list_startup_entries();
                 let total = entries.len();
                 *cache_in.lock().unwrap() = entries.clone();
@@ -981,8 +999,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let mapped: Vec<StartupRowData> = filtered
                             .into_iter()
                             .map(|(orig_idx, e)| {
+                                let icon_key = e.exe_path.to_ascii_lowercase();
                                 let (icon, has_icon) =
-                                    resolve_ui_icon(&e.exe_path, e.icon.as_deref());
+                                    resolve_ui_icon(&icon_key, e.icon.as_deref());
                                 StartupRowData {
                                     index: orig_idx as i32,
                                     name: e.name.into(),

@@ -73,6 +73,7 @@ pub struct ProcessEntry {
     pub disk_bps: u64,
     pub gpu_pct: f32,
     pub exe_path: String,
+    pub icon_key: String,
     pub icon: Option<Arc<RawIcon>>,
     pub group_count: usize,
 }
@@ -83,6 +84,8 @@ pub struct ProcessCollector {
     path_cache: HashMap<(u32, u64), String>,
     /// Cache extracted small RGBA icons keyed by lowercase executable path.
     icon_cache: HashMap<String, Option<Arc<RawIcon>>>,
+    /// Reusable buffer for `NtQuerySystemInformation(SystemProcessInformation)`.
+    nt_buf: Vec<u8>,
 }
 
 impl ProcessCollector {
@@ -93,6 +96,7 @@ impl ProcessCollector {
             logical_cpus,
             path_cache: HashMap::with_capacity(256),
             icon_cache: HashMap::with_capacity(128),
+            nt_buf: Vec::new(),
         }
     }
 
@@ -101,18 +105,19 @@ impl ProcessCollector {
         self.path_cache.shrink_to_fit();
         self.icon_cache.clear();
         self.icon_cache.shrink_to_fit();
+        self.nt_buf.clear();
+        self.nt_buf.shrink_to_fit();
     }
 
-    fn cached_icon(&mut self, exe_path: &str) -> Option<Arc<RawIcon>> {
-        if exe_path.is_empty() {
+    fn cached_icon(&mut self, key: &str, exe_path: &str) -> Option<Arc<RawIcon>> {
+        if key.is_empty() {
             return None;
         }
-        let key = exe_path.to_ascii_lowercase();
-        if let Some(cached) = self.icon_cache.get(&key) {
+        if let Some(cached) = self.icon_cache.get(key) {
             return cached.clone();
         }
         let extracted = extract_small_icon(exe_path).map(Arc::new);
-        self.icon_cache.insert(key, extracted.clone());
+        self.icon_cache.insert(key.to_string(), extracted.clone());
         extracted
     }
 
@@ -126,9 +131,10 @@ impl ProcessCollector {
                 .with_disk_usage(),
         );
 
-        let suspended_pids = query_suspended_pids();
+        let suspended_pids = query_suspended_pids(&mut self.nt_buf);
         let mut rows = Vec::with_capacity(sys.processes().len());
         let mut live_keys = HashSet::with_capacity(sys.processes().len());
+        let mut live_icon_keys = HashSet::with_capacity(128);
 
         for (pid, proc_) in sys.processes() {
             let pid_u32 = pid.as_u32();
@@ -138,23 +144,29 @@ impl ProcessCollector {
             let start_time = proc_.start_time();
             let key = (pid_u32, start_time);
 
-            let exe_path = if let Some(cached) = self.path_cache.get(&key) {
-                cached.clone()
+            let (exe_path, efficiency_mode) = if let Some(cached) = self.path_cache.get(&key) {
+                let eff = if pid_u32 > 4 {
+                    query_efficiency_mode(pid_u32)
+                } else {
+                    false
+                };
+                (cached.clone(), eff)
             } else {
-                let resolved = query_process_path(pid_u32);
+                let (resolved, eff) = query_path_and_efficiency(pid_u32);
                 self.path_cache.insert(key, resolved.clone());
-                resolved
+                (resolved, eff)
             };
             live_keys.insert(key);
 
-            let icon = self.cached_icon(&exe_path);
+            let icon_key = exe_path.to_ascii_lowercase();
+            let icon = if icon_key.is_empty() {
+                None
+            } else {
+                live_icon_keys.insert(icon_key.clone());
+                self.cached_icon(&icon_key, &exe_path)
+            };
             let is_suspended =
                 suspended_pids.contains(&pid_u32) || matches!(proc_.status(), ProcessStatus::Stop);
-            let efficiency_mode = if pid_u32 > 4 {
-                query_efficiency_mode(pid_u32)
-            } else {
-                false
-            };
 
             let disk = proc_.disk_usage();
             let disk_bps = disk.read_bytes.saturating_add(disk.written_bytes);
@@ -181,27 +193,29 @@ impl ProcessCollector {
                 disk_bps,
                 gpu_pct: gpu_by_pid.get(&pid_u32).copied().unwrap_or(0.0),
                 exe_path,
+                icon_key,
                 icon,
                 group_count: 1,
             });
         }
 
         self.path_cache.retain(|k, _| live_keys.contains(k));
+        self.icon_cache.retain(|k, _| live_icon_keys.contains(k));
         rows
     }
 }
 
 pub fn group_by_app(rows: &[ProcessEntry]) -> Vec<ProcessEntry> {
-    let mut map: HashMap<String, ProcessEntry> = HashMap::with_capacity(rows.len());
+    let mut map: HashMap<String, (ProcessEntry, u64)> = HashMap::with_capacity(rows.len());
     for r in rows {
         let key = r.name.to_ascii_lowercase();
-        if let Some(agg) = map.get_mut(&key) {
+        if let Some((agg, best_mem)) = map.get_mut(&key) {
             agg.cpu_pct = (agg.cpu_pct + r.cpu_pct).min(100.0);
             agg.memory_bytes = agg.memory_bytes.saturating_add(r.memory_bytes);
             agg.disk_bps = agg.disk_bps.saturating_add(r.disk_bps);
             agg.gpu_pct = (agg.gpu_pct + r.gpu_pct).min(100.0);
             agg.group_count += 1;
-            agg.efficiency_mode |= r.efficiency_mode;
+            agg.efficiency_mode &= r.efficiency_mode;
             agg.is_suspended &= r.is_suspended;
             agg.status = if agg.is_suspended {
                 "Suspended".into()
@@ -212,18 +226,21 @@ pub fn group_by_app(rows: &[ProcessEntry]) -> Vec<ProcessEntry> {
             };
             if agg.exe_path.is_empty() && !r.exe_path.is_empty() {
                 agg.exe_path = r.exe_path.clone();
+                agg.icon_key = r.icon_key.clone();
             }
             if agg.icon.is_none() && r.icon.is_some() {
                 agg.icon = r.icon.clone();
             }
-            if r.memory_bytes > 0 && agg.pid == 0 {
+            // Deterministic representative PID: highest single-process memory, tie-break by lowest PID.
+            if r.memory_bytes > *best_mem || (r.memory_bytes == *best_mem && r.pid < agg.pid) {
+                *best_mem = r.memory_bytes;
                 agg.pid = r.pid;
             }
         } else {
-            map.insert(key, r.clone());
+            map.insert(key, (r.clone(), r.memory_bytes));
         }
     }
-    map.into_values().collect()
+    map.into_values().map(|(entry, _)| entry).collect()
 }
 
 fn process_status_rank(p: &ProcessEntry) -> u8 {
@@ -347,39 +364,63 @@ pub fn format_rate(bytes_per_sec: u64) -> String {
 }
 
 #[cfg(windows)]
-fn query_process_path(pid: u32) -> String {
+fn query_path_and_efficiency(pid: u32) -> (String, bool) {
+    use std::ffi::c_void;
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        GetProcessInformation, OpenProcess, ProcessPowerThrottling, QueryFullProcessImageNameW,
+        PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return String::new();
+            return (String::new(), false);
         };
         let mut buf = [0u16; 520];
         let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
+        let path_ok = QueryFullProcessImageNameW(
             handle,
             PROCESS_NAME_WIN32,
             PWSTR(buf.as_mut_ptr()),
             &mut len,
         )
         .is_ok();
-        let _ = CloseHandle(handle);
-        if ok && len > 0 {
+        let path = if path_ok && len > 0 {
             String::from_utf16_lossy(&buf[..len as usize])
         } else {
             String::new()
-        }
+        };
+
+        let eff = if pid > 4 {
+            let mut state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: 0,
+                StateMask: 0,
+            };
+            let ok = GetProcessInformation(
+                handle,
+                ProcessPowerThrottling,
+                &mut state as *mut PROCESS_POWER_THROTTLING_STATE as *mut c_void,
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+            .is_ok();
+            ok && (state.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) != 0
+                && (state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) != 0
+        } else {
+            false
+        };
+
+        let _ = CloseHandle(handle);
+        (path, eff)
     }
 }
 
 #[cfg(not(windows))]
-fn query_process_path(_pid: u32) -> String {
-    String::new()
+fn query_path_and_efficiency(_pid: u32) -> (String, bool) {
+    (String::new(), false)
 }
 
 /// Detects Windows 11 Efficiency Mode (EcoQoS) via `GetProcessInformation(ProcessPowerThrottling)`.
@@ -424,7 +465,7 @@ fn query_efficiency_mode(_pid: u32) -> bool {
 /// to find every PID whose threads are all in `StateWait (5)` + `WaitReason::Suspended (5)`,
 /// matching Windows 11 Task Manager's Suspended/Sleeping UWP process detection.
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn query_suspended_pids() -> HashSet<u32> {
+fn query_suspended_pids(buf: &mut Vec<u8>) -> HashSet<u32> {
     use std::ffi::c_void;
     use windows::core::{s, w};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -447,8 +488,11 @@ fn query_suspended_pids() -> HashSet<u32> {
         let nt_query: extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32 =
             std::mem::transmute(addr);
 
-        let mut buf_size: u32 = 512 * 1024;
-        let mut buf = vec![0u8; buf_size as usize];
+        let mut buf_size: u32 = (buf.len() as u32).max(512 * 1024);
+        if buf.len() < buf_size as usize {
+            buf.resize(buf_size as usize, 0);
+        }
+        let mut succeeded = false;
         for _ in 0..4 {
             let mut needed = 0u32;
             let status = nt_query(
@@ -458,6 +502,7 @@ fn query_suspended_pids() -> HashSet<u32> {
                 &mut needed,
             );
             if status == 0 {
+                succeeded = true;
                 break;
             } else if status == STATUS_INFO_LENGTH_MISMATCH {
                 buf_size = needed.max(buf_size.saturating_mul(2)).min(32 * 1024 * 1024);
@@ -465,6 +510,9 @@ fn query_suspended_pids() -> HashSet<u32> {
             } else {
                 return suspended;
             }
+        }
+        if !succeeded {
+            return suspended;
         }
 
         let mut offset = 0usize;
@@ -521,7 +569,7 @@ fn query_suspended_pids() -> HashSet<u32> {
 }
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]
-fn query_suspended_pids() -> HashSet<u32> {
+fn query_suspended_pids(_buf: &mut Vec<u8>) -> HashSet<u32> {
     HashSet::new()
 }
 
@@ -566,6 +614,13 @@ pub fn set_efficiency_mode(pid: u32, enable: bool) -> Result<(), String> {
                 &state as *const PROCESS_POWER_THROTTLING_STATE as *const c_void,
                 std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
             );
+            if throttle_res.is_err() {
+                let _ = CloseHandle(handle);
+                return Err(format!(
+                    "Failed to {} Efficiency Mode for PID {pid}.",
+                    if enable { "enable" } else { "disable" }
+                ));
+            }
             // Match Windows 11 Task Manager: EcoQoS pairs with Idle priority when enabled,
             // and restores Normal priority when disabled.
             let _ = SetPriorityClass(
@@ -577,13 +632,7 @@ pub fn set_efficiency_mode(pid: u32, enable: bool) -> Result<(), String> {
                 },
             );
             let _ = CloseHandle(handle);
-
-            throttle_res.map_err(|_| {
-                format!(
-                    "Failed to {} Efficiency Mode for PID {pid}.",
-                    if enable { "enable" } else { "disable" }
-                )
-            })
+            Ok(())
         }
     }
     #[cfg(not(windows))]
@@ -818,6 +867,7 @@ mod tests {
     use super::*;
 
     fn sample(pid: u32, name: &str, cpu: f32, mem: u64, gpu: f32) -> ProcessEntry {
+        let exe_path = format!(r"C:\Apps\{name}");
         ProcessEntry {
             pid,
             name: name.into(),
@@ -828,7 +878,8 @@ mod tests {
             memory_bytes: mem,
             disk_bps: 0,
             gpu_pct: gpu,
-            exe_path: format!(r"C:\Apps\{name}"),
+            icon_key: exe_path.to_ascii_lowercase(),
+            exe_path,
             icon: None,
             group_count: 1,
         }
@@ -836,16 +887,19 @@ mod tests {
 
     #[test]
     fn filters_sorts_and_groups_processes() {
-        let mut p1 = sample(10, "chrome.exe", 5.0, 800, 2.0);
+        let mut p1 = sample(10, "chrome.exe", 5.0, 400, 2.0);
         p1.efficiency_mode = true;
         p1.status = "Efficiency".into();
+        let mut p2 = sample(11, "chrome.exe", 7.0, 800, 3.0);
+        p2.efficiency_mode = true;
+        p2.status = "Efficiency".into();
         let mut p4 = sample(42, "explorer.exe", 2.0, 300, 1.0);
         p4.is_suspended = true;
         p4.status = "Suspended".into();
 
         let list = vec![
             p1,
-            sample(11, "chrome.exe", 7.0, 400, 3.0),
+            p2,
             sample(25, "code.exe", 18.0, 1200, 0.5),
             p4,
         ];
@@ -854,19 +908,31 @@ mod tests {
         assert_eq!(grouped.len(), 3);
         let chrome = grouped.iter().find(|p| p.name == "chrome.exe").unwrap();
         assert_eq!(chrome.group_count, 2);
+        // Representative PID is the highest-memory process in the group (PID 11, 800 bytes).
+        assert_eq!(chrome.pid, 11);
         assert_eq!(chrome.memory_bytes, 1200);
         assert!(chrome.efficiency_mode);
         assert_eq!(chrome.status, "Efficiency");
         assert!((chrome.cpu_pct - 12.0).abs() < 0.01);
         assert!((chrome.gpu_pct - 5.0).abs() < 0.01);
 
+        // If only one member of a group is in Efficiency Mode, the whole group reports Running.
+        let mut mixed_a = sample(100, "edge.exe", 1.0, 500, 0.0);
+        mixed_a.efficiency_mode = true;
+        mixed_a.status = "Efficiency".into();
+        let mixed_b = sample(101, "edge.exe", 2.0, 900, 0.0);
+        let mixed_grouped = group_by_app(&[mixed_a, mixed_b]);
+        assert_eq!(mixed_grouped.len(), 1);
+        assert_eq!(mixed_grouped[0].pid, 101);
+        assert!(!mixed_grouped[0].efficiency_mode);
+        assert_eq!(mixed_grouped[0].status, "Running");
+
         let by_gpu = filter_and_sort(&list, "", Some(ProcessSortColumn::Gpu), true, false, 10);
         assert_eq!(by_gpu[0].pid, 11);
 
         // Status search and sorting group Suspended & Efficiency cleanly.
         let eff_only = filter_and_sort(&list, "efficiency", None, false, false, 10);
-        assert_eq!(eff_only.len(), 1);
-        assert_eq!(eff_only[0].pid, 10);
+        assert_eq!(eff_only.len(), 2);
 
         let by_status = filter_and_sort(&list, "", Some(ProcessSortColumn::Status), false, false, 10);
         assert_eq!(by_status[0].status, "Suspended");
