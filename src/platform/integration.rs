@@ -209,10 +209,12 @@ mod win_ifeo {
     use super::*;
     use std::ffi::c_void;
     use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
         RegQueryInfoKeyW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE,
-        REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+        KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ,
+        RRF_RT_REG_SZ,
     };
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -281,23 +283,40 @@ mod win_ifeo {
         }
     }
 
-    pub fn delete_debugger_value_and_cleanup() -> Result<(), String> {
+    fn delete_debugger_in_view(view_flag: REG_SAM_FLAGS) -> Result<(), String> {
         let sub_w = to_wide(IFEO_TASKMGR_KEY);
         let name_w = to_wide(IFEO_DEBUGGER_VALUE);
+        let legacy_marker_w = to_wide("RustWTMTaskManager");
         unsafe {
             let mut key = HKEY::default();
-            if RegOpenKeyExW(
+            let open_res = RegOpenKeyExW(
                 HKEY_LOCAL_MACHINE,
                 PCWSTR(sub_w.as_ptr()),
                 None,
-                KEY_SET_VALUE | KEY_READ,
+                KEY_SET_VALUE | KEY_READ | view_flag,
                 &mut key,
-            )
-            .is_err()
-            {
+            );
+            if open_res == ERROR_FILE_NOT_FOUND {
                 return Ok(());
             }
-            let _ = RegDeleteValueW(key, PCWSTR(name_w.as_ptr()));
+            if open_res.is_err() {
+                return Err(format!(
+                    "Failed to open IFEO taskmgr.exe registry key ({:?}).",
+                    open_res
+                ));
+            }
+
+            let del_res = RegDeleteValueW(key, PCWSTR(name_w.as_ptr()));
+            if del_res.is_err() && del_res != ERROR_FILE_NOT_FOUND {
+                let _ = RegCloseKey(key);
+                return Err(format!(
+                    "Failed to delete IFEO Debugger value ({:?}).",
+                    del_res
+                ));
+            }
+
+            // Clean up any leftover legacy marker value so the empty key can be removed cleanly.
+            let _ = RegDeleteValueW(key, PCWSTR(legacy_marker_w.as_ptr()));
 
             // Only delete the taskmgr.exe subkey if it has zero remaining subkeys and values.
             let mut subkeys = 0u32;
@@ -322,6 +341,19 @@ mod win_ifeo {
             if info_ok && subkeys == 0 && values == 0 {
                 let _ = RegDeleteKeyW(HKEY_LOCAL_MACHINE, PCWSTR(sub_w.as_ptr()));
             }
+        }
+        Ok(())
+    }
+
+    pub fn delete_debugger_value_and_cleanup() -> Result<(), String> {
+        delete_debugger_in_view(KEY_WOW64_64KEY)?;
+        delete_debugger_in_view(KEY_WOW64_32KEY)?;
+
+        // Read-back verification so we never report success if Debugger still exists.
+        if let Some(remaining) = read_debugger_value() {
+            return Err(format!(
+                "IFEO Debugger value is still present after removal ({remaining})."
+            ));
         }
         Ok(())
     }
