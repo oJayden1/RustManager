@@ -1,0 +1,75 @@
+[package]
+name = "rustmanager"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[[bin]]
+name = "RustManager"
+path = "src/main.rs"
+
+[features]
+default = ["femtovg"]
+femtovg = ["slint/renderer-femtovg"]
+femtovg-wgpu = ["slint/renderer-femtovg-wgpu"]
+# Optional for MSVC builds with VS C++ Build Tools + Windows SDK installed:
+skia = ["slint/renderer-skia"]
+
+[dependencies]
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "unstable-winit-030",
+    "raw-window-handle-06",
+] }
+raw-window-handle = "0.6"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+nvml-wrapper = "0.13"
+tray-icon = "0.27"
+serde = { version = "1.0", features = ["derive"] }
+toml = "1.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_TaskScheduler",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_Wmi",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+slint-build = "1.19"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+opt-level = "s"
+panic = "abort"

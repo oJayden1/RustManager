@@ -1,0 +1,406 @@
+import { Theme } from "theme.slint";
+import { NavRail } from "components/nav_rail.slint";
+import { ProcessesPage, ProcessRowData } from "pages/processes.slint";
+import { PerformancePage, PerfData } from "pages/performance.slint";
+import { StartupPage, StartupRowData } from "pages/startup.slint";
+import { ServicesPage, ServiceRowData } from "pages/services.slint";
+import { SettingsPage } from "pages/settings.slint";
+
+export { Theme, ProcessRowData, PerfData, StartupRowData, ServiceRowData }
+
+export component AppWindow inherits Window {
+    in property <string> app-name: "RustManager";
+    in property <string> app-version: "0.1.0";
+    in-out property <int> active-tab: 0;
+    in property <bool> is-elevated: false;
+    in-out property <bool> nav-collapsed: false;
+    in property <bool> mica-supported: true;
+    in-out property <bool> use-mica: true;
+    in-out property <bool> close-to-tray: true;
+    in-out property <bool> pin-on-top: false;
+    in property <int> windows-build: 0;
+    in property <string> theme-label: "System";
+    in-out property <int> theme-preset-index: 0;
+    in-out property <int> refresh-ms: 1000;
+    in-out property <float> custom-hue: 210.0;
+    in-out property <float> custom-sat: 72.0;
+    in-out property <float> custom-light: 66.0;
+    in property <string> custom-hex: "#60A8E8";
+    in property <string> system-accent-hex: "#60CDFF";
+
+    // Slim bottom status bar
+    in property <string> bar-cpu: "—";
+    in property <string> bar-cpu-temp: "—";
+    in property <string> bar-ram: "—";
+    in property <string> bar-gpu: "—";
+    in property <string> bar-gpu-temp: "—";
+
+    // Processes state
+    in property <[ProcessRowData]> process-rows;
+    in property <int> process-total-count: 0;
+    in-out property <bool> process-grouped: false;
+    in-out property <string> process-status: "";
+    in-out property <bool> process-status-error: false;
+
+    // Performance state
+    in property <PerfData> perf-data;
+
+    // Startup Apps state
+    in property <[StartupRowData]> startup-rows;
+    in property <int> startup-total-count: 0;
+    in-out property <string> startup-status: "";
+    in-out property <bool> startup-status-error: false;
+
+    // Services state
+    in property <[ServiceRowData]> service-rows;
+    in property <int> service-total-count: 0;
+    in-out property <string> service-status: "";
+    in-out property <bool> service-status-error: false;
+
+    // Milestone 4 Integration state
+    in-out property <bool> run-as-admin: false;
+    in-out property <bool> startup-task-enabled: false;
+    in-out property <bool> startup-task-elevated: true;
+    in property <string> protected-path-text: "C:\\Program Files\\RustManager\\RustManager.exe";
+    in property <bool> installed-in-pf: false;
+    in property <string> ifeo-status-label: "Windows Default";
+    in property <bool> ifeo-is-rustmanager: false;
+    in property <string> manual-revert-cmd: "";
+    in-out property <string> settings-status: "";
+    in-out property <bool> settings-status-error: false;
+
+    callback tab-changed(int);
+    callback nav-collapsed-changed(bool);
+    callback toggle-mica(bool);
+    callback toggle-close-to-tray(bool);
+    callback toggle-always-on-top(bool);
+    callback cycle-theme();
+    callback preset-selected(int);
+    callback custom-color-changed(float, float, float);
+    callback refresh-changed(int);
+
+    callback process-search-changed(string);
+    callback process-sort-changed(int, bool);
+    callback process-group-changed(bool);
+    callback process-end-task(int);
+    callback process-end-tree(int);
+    callback process-restart(int, string);
+    callback process-set-priority(int, int);
+    callback process-copy-text(string, string);
+    callback process-open-location(string);
+    callback process-run-task(string, bool);
+    callback force-refresh();
+
+    callback startup-refresh();
+    callback startup-toggle(int, bool);
+    callback startup-open-location(string);
+
+    callback services-search-changed(string);
+    callback services-state-filter-changed(int);
+    callback services-refresh();
+    callback service-action(string, int);
+
+    callback toggle-run-as-admin(bool);
+    callback toggle-startup-task(bool);
+    callback set-startup-privilege(bool);
+    callback install-program-files();
+    callback create-desktop-shortcut();
+    callback replace-taskmgr();
+    callback restore-taskmgr();
+    callback copy-revert-cmd();
+
+    title: root.app-name;
+    min-width: 820px;
+    min-height: 540px;
+    preferred-width: 1160px;
+    preferred-height: 760px;
+
+    always-on-top: root.pin-on-top;
+    background: transparent;
+
+    root-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(ev) => {
+            if ev.modifiers.control && (ev.text == "f" || ev.text == "F") {
+                if root.active-tab == 0 {
+                    proc-page.focus-search();
+                    return accept;
+                } else if root.active-tab == 3 {
+                    svc-page.focus-search();
+                    return accept;
+                }
+            } else if ev.text == Key.Escape {
+                if root.active-tab == 0 {
+                    proc-page.clear-search-and-dismiss();
+                    root-focus.focus();
+                    return accept;
+                } else if root.active-tab == 3 {
+                    svc-page.clear-search();
+                    root-focus.focus();
+                    return accept;
+                }
+            } else if ev.text == Key.F5 {
+                root.force-refresh();
+                return accept;
+            } else if ev.text == Key.Delete && root.active-tab == 0 {
+                if !proc-page.text-input-focused {
+                    proc-page.trigger-delete-selected();
+                    return accept;
+                }
+            }
+            reject
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Theme.window-tint;
+
+            VerticalLayout {
+                spacing: 0px;
+
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    spacing: 0px;
+
+                    NavRail {
+                        app-name: root.app-name;
+                        active-tab: root.active-tab;
+                        is-elevated: root.is-elevated;
+                        collapsed <=> root.nav-collapsed;
+                        tab-selected(idx) => {
+                            root.active-tab = idx;
+                            root.tab-changed(idx);
+                        }
+                        toggle-collapsed => {
+                            root.nav-collapsed-changed(root.nav-collapsed);
+                        }
+                    }
+
+                    // Main rounded Fluent content surface
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        background: transparent;
+
+                        Rectangle {
+                            x: 0px;
+                            y: 8px;
+                            width: parent.width - 8px;
+                            height: parent.height - 12px;
+                            border-radius: 8px;
+                            background: Theme.content-surface;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 10px;
+
+                                // Page header
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    height: 42px;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 1px;
+                                        alignment: center;
+
+                                        Text {
+                                            text: root.active-tab == 0 ? "Processes"
+                                                : root.active-tab == 1 ? "Performance"
+                                                : root.active-tab == 2 ? "Startup Apps"
+                                                : root.active-tab == 3 ? "Services"
+                                                : "Settings";
+                                            font-family: Theme.font-ui;
+                                            font-size: 20px;
+                                            font-weight: 600;
+                                            color: Theme.text-primary;
+                                        }
+
+                                        Text {
+                                            text: root.active-tab == 0 ? "Live processes, grouping, priority, and GPU activity"
+                                                : root.active-tab == 1 ? "CPU, memory, GPU, storage temperatures, and network"
+                                                : root.active-tab == 2 ? "Non-destructive StartupApproved flags and publishers"
+                                                : root.active-tab == 3 ? "Windows Service Control Manager"
+                                                : "Appearance, tray behavior, and Windows integration";
+                                            font-family: Theme.font-ui;
+                                            font-size: 11.5px;
+                                            color: Theme.text-secondary;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 6px;
+
+                                        Rectangle {
+                                            width: 8px;
+                                            height: 8px;
+                                            border-radius: 4px;
+                                            background: Theme.accent;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+
+                                        Text {
+                                            text: Theme.use-amoled ? "AMOLED"
+                                                : (root.use-mica && root.mica-supported ? "Mica" : "Solid");
+                                            font-family: Theme.font-ui;
+                                            font-size: 11px;
+                                            color: Theme.text-muted;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    vertical-stretch: 1;
+                                    background: transparent;
+
+                                    proc-page := ProcessesPage {
+                                        width: 100%;
+                                        height: 100%;
+                                        visible: root.active-tab == 0;
+                                        rows: root.process-rows;
+                                        total-count: root.process-total-count;
+                                        group-by-app <=> root.process-grouped;
+                                        status-message: root.process-status;
+                                        status-is-error: root.process-status-error;
+                                        search-changed(q) => { root.process-search-changed(q); }
+                                        sort-changed(col, desc) => { root.process-sort-changed(col, desc); }
+                                        group-toggle(g) => { root.process-group-changed(g); }
+                                        end-task(pid) => { root.process-end-task(pid); }
+                                        end-task-tree(pid) => { root.process-end-tree(pid); }
+                                        restart-task(pid, path) => { root.process-restart(pid, path); }
+                                        set-priority(pid, p) => { root.process-set-priority(pid, p); }
+                                        copy-text(txt, lbl) => { root.process-copy-text(txt, lbl); }
+                                        open-location(path) => { root.process-open-location(path); }
+                                        run-new-task(cmd, elev) => { root.process-run-task(cmd, elev); }
+                                        list-focused => { root-focus.focus(); }
+                                    }
+
+                                    if root.active-tab == 1 : PerformancePage {
+                                        width: 100%;
+                                        height: 100%;
+                                        data: root.perf-data;
+                                    }
+
+                                    if root.active-tab == 2 : StartupPage {
+                                        width: 100%;
+                                        height: 100%;
+                                        rows: root.startup-rows;
+                                        total-count: root.startup-total-count;
+                                        status-message: root.startup-status;
+                                        status-is-error: root.startup-status-error;
+                                        refresh-clicked => { root.startup-refresh(); }
+                                        toggle-entry(idx, enabled) => { root.startup-toggle(idx, enabled); }
+                                        open-location(path) => { root.startup-open-location(path); }
+                                    }
+
+                                    svc-page := ServicesPage {
+                                        width: 100%;
+                                        height: 100%;
+                                        visible: root.active-tab == 3;
+                                        rows: root.service-rows;
+                                        total-count: root.service-total-count;
+                                        status-message: root.service-status;
+                                        status-is-error: root.service-status-error;
+                                        search-changed(q) => { root.services-search-changed(q); }
+                                        state-filter-changed(f) => { root.services-state-filter-changed(f); }
+                                        refresh-clicked => { root.services-refresh(); }
+                                        service-action(name, action) => { root.service-action(name, action); }
+                                    }
+
+                                    if root.active-tab == 4 : SettingsPage {
+                                        width: 100%;
+                                        height: 100%;
+                                        mica-supported: root.mica-supported;
+                                        use-mica <=> root.use-mica;
+                                        close-to-tray <=> root.close-to-tray;
+                                        always-on-top <=> root.pin-on-top;
+                                        theme-label: root.theme-label;
+                                        theme-preset-index <=> root.theme-preset-index;
+                                        refresh-ms <=> root.refresh-ms;
+                                        custom-hue <=> root.custom-hue;
+                                        custom-sat <=> root.custom-sat;
+                                        custom-light <=> root.custom-light;
+                                        custom-hex: root.custom-hex;
+                                        system-accent-hex: root.system-accent-hex;
+                                        windows-build: root.windows-build;
+                                        is-elevated: root.is-elevated;
+                                        run-as-admin <=> root.run-as-admin;
+                                        startup-task-enabled <=> root.startup-task-enabled;
+                                        startup-task-elevated <=> root.startup-task-elevated;
+                                        protected-path-text: root.protected-path-text;
+                                        installed-in-pf: root.installed-in-pf;
+                                        ifeo-status-label: root.ifeo-status-label;
+                                        ifeo-is-rustmanager: root.ifeo-is-rustmanager;
+                                        manual-revert-cmd: root.manual-revert-cmd;
+                                        status-message: root.settings-status;
+                                        status-is-error: root.settings-status-error;
+                                        toggle-mica(v) => { root.toggle-mica(v); }
+                                        toggle-close-to-tray(v) => { root.toggle-close-to-tray(v); }
+                                        toggle-always-on-top(v) => { root.toggle-always-on-top(v); }
+                                        cycle-theme() => { root.cycle-theme(); }
+                                        preset-selected(idx) => { root.preset-selected(idx); }
+                                        custom-color-changed(h, s, l) => { root.custom-color-changed(h, s, l); }
+                                        refresh-changed(ms) => { root.refresh-changed(ms); }
+                                        toggle-run-as-admin(v) => { root.toggle-run-as-admin(v); }
+                                        toggle-startup-task(v) => { root.toggle-startup-task(v); }
+                                        set-startup-privilege(v) => { root.set-startup-privilege(v); }
+                                        install-program-files() => { root.install-program-files(); }
+                                        create-desktop-shortcut() => { root.create-desktop-shortcut(); }
+                                        replace-taskmgr() => { root.replace-taskmgr(); }
+                                        restore-taskmgr() => { root.restore-taskmgr(); }
+                                        copy-revert-cmd() => { root.copy-revert-cmd(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Slim bottom status bar (CPU %, Temp, RAM, GPU %, Temp)
+                Rectangle {
+                    height: 24px;
+                    background: Theme.is-dark ? #11111180 : #e8e8e890;
+
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: 1px;
+                        background: Theme.divider;
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 12px;
+                        alignment: start;
+
+                        Text { text: "CPU " + root.bar-cpu; font-family: Theme.font-ui; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; overflow: elide; }
+                        Text { text: root.bar-cpu-temp; font-family: Theme.font-ui; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
+                        Text { text: "RAM " + root.bar-ram; font-family: Theme.font-ui; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; overflow: elide; }
+                        Text { text: "GPU " + root.bar-gpu; font-family: Theme.font-ui; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; overflow: elide; }
+                        Text { text: root.bar-gpu-temp; font-family: Theme.font-ui; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
+
+                        Rectangle { horizontal-stretch: 1; }
+
+                        Text {
+                            text: root.app-name + " v" + root.app-version;
+                            font-family: Theme.font-ui;
+                            font-size: 10.5px;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

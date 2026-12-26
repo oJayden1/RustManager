@@ -1,0 +1,716 @@
+import { Theme } from "../theme.slint";
+import { CheckBox, LineEdit, ListView } from "std-widgets.slint";
+
+export struct ProcessRowData {
+    pid: int,
+    name: string,
+    status: string,
+    cpu-text: string,
+    mem-text: string,
+    disk-text: string,
+    gpu-text: string,
+    exe-path: string,
+    cpu-high: bool,
+    group-count: int,
+}
+
+component SortHeader inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> desc;
+    in property <TextHorizontalAlignment> align: left;
+    callback clicked();
+
+    height: 30px;
+    background: touch.has-hover ? Theme.row-hover : transparent;
+    border-radius: 4px;
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        alignment: root.align == TextHorizontalAlignment.right ? end : start;
+
+        Text {
+            text: root.label + (root.active ? (root.desc ? " ▾" : " ▴") : "");
+            font-family: Theme.font-ui;
+            font-size: 11px;
+            font-weight: root.active ? 600 : 500;
+            color: root.active ? Theme.accent : Theme.text-secondary;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component ContextMenuItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    callback clicked();
+
+    height: 28px;
+    border-radius: 4px;
+    background: root.enabled && t.has-hover ? Theme.nav-selected : transparent;
+    opacity: root.enabled ? 1.0 : 0.4;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label;
+            font-family: Theme.font-ui;
+            font-size: 12px;
+            color: root.danger ? Theme.status-bad : Theme.text-primary;
+            vertical-alignment: center;
+        }
+    }
+
+    t := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component PriorityChip inherits Rectangle {
+    in property <string> label;
+    callback clicked();
+
+    height: 24px;
+    horizontal-stretch: 1;
+    border-radius: 4px;
+    background: t.has-hover ? Theme.accent : Theme.input-bg;
+    border-width: 1px;
+    border-color: Theme.card-border;
+
+    Text {
+        text: root.label;
+        font-family: Theme.font-ui;
+        font-size: 10px;
+        color: t.has-hover ? Theme.on-accent : Theme.text-secondary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    t := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component ProcessesPage inherits Rectangle {
+    in property <[ProcessRowData]> rows;
+    in property <int> total-count: 0;
+    in-out property <int> selected-pid: -1;
+    in-out property <string> selected-name: "";
+    in-out property <string> selected-path: "";
+    in property <string> status-message: "";
+    in property <bool> status-is-error: false;
+    in-out property <int> sort-column: 3; // 0=Name,1=PID,2=Status,3=CPU,4=Memory,5=Disk,6=GPU
+    in-out property <bool> sort-desc: true;
+    in-out property <bool> group-by-app: false;
+
+    // Search & focus tracking
+    in-out property <string> search-text: "";
+    out property <bool> text-input-focused: search-box.has-focus || root.show-run-bar;
+
+    // Inline Run New Task bar state
+    in-out property <bool> show-run-bar: false;
+    in-out property <string> run-command: "";
+    in-out property <bool> run-elevated: false;
+
+    // Right-click context menu state
+    in-out property <bool> ctx-open: false;
+    in-out property <length> ctx-x: 120px;
+    in-out property <length> ctx-y: 120px;
+
+    callback search-changed(string);
+    callback sort-changed(int, bool);
+    callback group-toggle(bool);
+    callback end-task(int);
+    callback end-task-tree(int);
+    callback restart-task(int, string);
+    callback set-priority(int, int); // 0=Low..4=High
+    callback copy-text(string, string); // (text, label)
+    callback open-location(string);
+    callback run-new-task(string, bool);
+    callback list-focused();
+
+    public function focus-search() {
+        search-box.focus();
+    }
+
+    public function clear-search-and-dismiss() {
+        root.ctx-open = false;
+        root.show-run-bar = false;
+        if root.search-text != "" {
+            root.search-text = "";
+            root.search-changed("");
+        }
+    }
+
+    public function trigger-delete-selected() {
+        if !root.text-input-focused && root.selected-pid > 0 && !root.ctx-open {
+            root.end-task(root.selected-pid);
+        }
+    }
+
+    background: transparent;
+
+    VerticalLayout {
+        spacing: 8px;
+
+        // Top toolbar: search + group toggle + run task + actions
+        HorizontalLayout {
+            spacing: 6px;
+            height: 34px;
+
+            search-box := LineEdit {
+                horizontal-stretch: 1;
+                placeholder-text: "Filter processes (Ctrl+F)...";
+                text <=> root.search-text;
+                font-size: 12px;
+                edited(text) => { root.search-changed(text); }
+            }
+
+            // Group-by-app vs Flat toggle
+            Rectangle {
+                width: 82px;
+                height: 32px;
+                border-radius: 6px;
+                background: root.group-by-app
+                    ? Theme.accent-subtle
+                    : (grp-touch.has-hover ? Theme.card-hover : Theme.card-bg);
+                border-width: 1px;
+                border-color: root.group-by-app ? Theme.accent : Theme.card-border;
+                y: (parent.height - self.height) / 2;
+
+                Text {
+                    text: root.group-by-app ? "Grouped" : "Flat";
+                    font-family: Theme.font-ui;
+                    font-size: 11.5px;
+                    font-weight: root.group-by-app ? 600 : 400;
+                    color: root.group-by-app ? Theme.accent : Theme.text-primary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                grp-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.group-by-app = !root.group-by-app;
+                        root.group-toggle(root.group-by-app);
+                    }
+                }
+            }
+
+            // Run new task
+            Rectangle {
+                width: 96px;
+                height: 32px;
+                border-radius: 6px;
+                background: run-btn.has-hover ? Theme.card-hover : Theme.card-bg;
+                border-width: 1px;
+                border-color: Theme.card-border;
+                y: (parent.height - self.height) / 2;
+
+                Text {
+                    text: "Run new task";
+                    font-family: Theme.font-ui;
+                    font-size: 11.5px;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                run-btn := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.show-run-bar = !root.show-run-bar;
+                    }
+                }
+            }
+
+            // End task
+            Rectangle {
+                width: 78px;
+                height: 32px;
+                border-radius: 6px;
+                background: root.selected-pid > 0
+                    ? (end-touch.has-hover ? Theme.accent-hover : Theme.accent)
+                    : Theme.card-bg;
+                opacity: root.selected-pid > 0 ? 1.0 : 0.45;
+                y: (parent.height - self.height) / 2;
+
+                Text {
+                    text: "End task";
+                    font-family: Theme.font-ui;
+                    font-size: 11.5px;
+                    font-weight: 600;
+                    color: root.selected-pid > 0 ? Theme.on-accent : Theme.text-muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                end-touch := TouchArea {
+                    enabled: root.selected-pid > 0;
+                    mouse-cursor: pointer;
+                    clicked => { root.end-task(root.selected-pid); }
+                }
+            }
+        }
+
+        // Inline Run New Task bar
+        if root.show-run-bar : Rectangle {
+            height: 44px;
+            border-radius: 6px;
+            background: Theme.card-bg;
+            border-width: 1px;
+            border-color: Theme.accent;
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 8px;
+
+                run-input := LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: "Type a program, folder, or command (e.g. cmd, wt, services.msc)...";
+                    text <=> root.run-command;
+                    font-size: 12px;
+                    accepted(cmd) => {
+                        root.run-new-task(cmd, root.run-elevated);
+                        root.show-run-bar = false;
+                        root.run-command = "";
+                    }
+                }
+
+                CheckBox {
+                    text: "Run as admin";
+                    checked <=> root.run-elevated;
+                }
+
+                Rectangle {
+                    width: 68px;
+                    height: 28px;
+                    border-radius: 5px;
+                    background: Theme.accent;
+                    y: (parent.height - self.height) / 2;
+
+                    Text {
+                        text: "Launch";
+                        font-family: Theme.font-ui;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: Theme.on-accent;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.run-new-task(root.run-command, root.run-elevated);
+                            root.show-run-bar = false;
+                            root.run-command = "";
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 58px;
+                    height: 28px;
+                    border-radius: 5px;
+                    background: Theme.input-bg;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    y: (parent.height - self.height) / 2;
+
+                    Text {
+                        text: "Cancel";
+                        font-family: Theme.font-ui;
+                        font-size: 11.5px;
+                        color: Theme.text-secondary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.show-run-bar = false; }
+                    }
+                }
+            }
+        }
+
+        // Compact status / error feedback bar
+        if root.status-message != "" : Rectangle {
+            height: 26px;
+            border-radius: 6px;
+            background: root.status-is-error ? #c42b1c26 : Theme.accent-subtle;
+            border-width: 1px;
+            border-color: root.status-is-error ? #c42b1c55 : Theme.card-border;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    text: root.status-message;
+                    font-family: Theme.font-ui;
+                    font-size: 11.5px;
+                    color: root.status-is-error ? Theme.status-bad : Theme.text-primary;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // Process table container
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: 8px;
+            background: Theme.card-bg;
+            border-width: 1px;
+            border-color: Theme.card-border;
+            clip: true;
+
+            VerticalLayout {
+                HorizontalLayout {
+                    height: 30px;
+                    padding-left: 6px;
+                    padding-right: 14px;
+                    spacing: 2px;
+
+                    SortHeader {
+                        horizontal-stretch: 1;
+                        label: "Name (" + root.total-count + ")";
+                        active: root.sort-column == 0;
+                        desc: root.sort-desc;
+                        clicked => {
+                            if root.sort-column == 0 { root.sort-desc = !root.sort-desc; }
+                            else { root.sort-column = 0; root.sort-desc = false; }
+                            root.sort-changed(root.sort-column, root.sort-desc);
+                        }
+                    }
+
+                    SortHeader {
+                        width: 54px;
+                        label: "PID";
+                        align: right;
+                        active: root.sort-column == 1;
+                        desc: root.sort-desc;
+                        clicked => {
+                            if root.sort-column == 1 { root.sort-desc = !root.sort-desc; }
+                            else { root.sort-column = 1; root.sort-desc = false; }
+                            root.sort-changed(root.sort-column, root.sort-desc);
+                        }
+                    }
+
+                    SortHeader {
+                        width: 64px;
+                        label: "Status";
+                        align: left;
+                        active: root.sort-column == 2;
+                        desc: root.sort-desc;
+                        clicked => {
+                            if root.sort-column == 2 { root.sort-desc = !root.sort-desc; }
+                            else { root.sort-column = 2; root.sort-desc = false; }
+                            root.sort-changed(root.sort-column, root.sort-desc);
+                        }
+                    }
+
+                    SortHeader {
+                        width: 56px;
+                        label: "CPU";
+                        align: right;
+                        active: root.sort-column == 3;
+                        desc: root.sort-desc;
+                        clicked => {
+                            if root.sort-column == 3 { root.sort-desc = !root.sort-desc; }
+                            else { root.sort-column = 3; root.sort-desc = true; }
+                            root.sort-changed(root.sort-column, root.sort-desc);
+                        }
+                    }
+
+                    SortHeader {
+                        width: 78px;
+                        label: "Memory";
+                        align: right;
+                        active: root.sort-column == 4;
+                        desc: root.sort-desc;
+                        clicked => {
+                            if root.sort-column == 4 { root.sort-desc = !root.sort-desc; }
+                            else { root.sort-column = 4; root.sort-desc = true; }
+                            root.sort-changed(root.sort-column, root.sort-desc);
+                        }
+                    }
+
+                    SortHeader {
+                        width: 74px;
+                        label: "Disk";
+                        align: right;
+                        active: root.sort-column == 5;
+                        desc: root.sort-desc;
+                        clicked => {
+                            if root.sort-column == 5 { root.sort-desc = !root.sort-desc; }
+                            else { root.sort-column = 5; root.sort-desc = true; }
+                            root.sort-changed(root.sort-column, root.sort-desc);
+                        }
+                    }
+
+                    SortHeader {
+                        width: 52px;
+                        label: "GPU";
+                        align: right;
+                        active: root.sort-column == 6;
+                        desc: root.sort-desc;
+                        clicked => {
+                            if root.sort-column == 6 { root.sort-desc = !root.sort-desc; }
+                            else { root.sort-column = 6; root.sort-desc = true; }
+                            root.sort-changed(root.sort-column, root.sort-desc);
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.divider;
+                }
+
+                ListView {
+                    vertical-stretch: 1;
+
+                    for row in root.rows : Rectangle {
+                        height: 29px;
+                        background: root.selected-pid == row.pid
+                            ? Theme.accent-subtle
+                            : row-touch.has-hover
+                                ? Theme.row-hover
+                                : transparent;
+
+                        if root.selected-pid == row.pid : Rectangle {
+                            x: 0px;
+                            y: 6px;
+                            width: 3px;
+                            height: 17px;
+                            border-radius: 1.5px;
+                            background: Theme.accent;
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 20px;
+                            spacing: 2px;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: row.group-count > 1 ? row.name + "  (" + row.group-count + ")" : row.name;
+                                font-family: Theme.font-ui;
+                                font-size: 12px;
+                                color: Theme.text-primary;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                width: 54px;
+                                text: row.group-count > 1 ? "—" : row.pid;
+                                font-family: Theme.font-ui;
+                                font-size: 11.5px;
+                                color: Theme.text-muted;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                width: 64px;
+                                text: row.status;
+                                font-family: Theme.font-ui;
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                horizontal-alignment: left;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                width: 56px;
+                                text: row.cpu-text;
+                                font-family: Theme.font-ui;
+                                font-size: 11.5px;
+                                font-weight: row.cpu-high ? 600 : 400;
+                                color: row.cpu-high ? Theme.accent : Theme.text-primary;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                width: 78px;
+                                text: row.mem-text;
+                                font-family: Theme.font-ui;
+                                font-size: 11.5px;
+                                color: Theme.text-primary;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                width: 74px;
+                                text: row.disk-text;
+                                font-family: Theme.font-ui;
+                                font-size: 11.5px;
+                                color: Theme.text-secondary;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                width: 52px;
+                                text: row.gpu-text;
+                                font-family: Theme.font-ui;
+                                font-size: 11.5px;
+                                color: Theme.text-secondary;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        row-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.selected-pid = row.pid;
+                                root.selected-name = row.name;
+                                root.selected-path = row.exe-path;
+                                root.ctx-open = false;
+                                root.list-focused();
+                            }
+                            pointer-event(ev) => {
+                                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right {
+                                    root.selected-pid = row.pid;
+                                    root.selected-name = row.name;
+                                    root.selected-path = row.exe-path;
+                                    root.ctx-x = max(8px, min(root.width - 228px, self.absolute-position.x - root.absolute-position.x + self.mouse-x));
+                                    if (self.absolute-position.y - root.absolute-position.y + self.mouse-y) > root.height - 252px {
+                                        root.ctx-y = max(44px, min(root.height - 252px, (self.absolute-position.y - root.absolute-position.y + self.mouse-y) - 244px));
+                                    } else {
+                                        root.ctx-y = max(44px, min(root.height - 252px, self.absolute-position.y - root.absolute-position.y + self.mouse-y));
+                                    }
+                                    root.ctx-open = true;
+                                    root.list-focused();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Dismiss backdrop for context menu
+    if root.ctx-open : TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.ctx-open = false; }
+    }
+
+    // Fluent right-click context menu
+    if root.ctx-open : Rectangle {
+        x: root.ctx-x;
+        y: root.ctx-y;
+        width: 220px;
+        height: 244px;
+        border-radius: 8px;
+        background: Theme.is-dark ? #2b2b2bf2 : #fffffff2;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        drop-shadow-blur: 14px;
+        drop-shadow-color: #00000055;
+        drop-shadow-offset-y: 4px;
+
+        VerticalLayout {
+            padding: 6px;
+            spacing: 2px;
+
+            ContextMenuItem {
+                label: "End task";
+                danger: true;
+                clicked => {
+                    root.ctx-open = false;
+                    root.end-task(root.selected-pid);
+                }
+            }
+            ContextMenuItem {
+                label: "End process tree";
+                danger: true;
+                clicked => {
+                    root.ctx-open = false;
+                    root.end-task-tree(root.selected-pid);
+                }
+            }
+            ContextMenuItem {
+                label: "Restart process";
+                enabled: root.selected-path != "";
+                clicked => {
+                    root.ctx-open = false;
+                    root.restart-task(root.selected-pid, root.selected-path);
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.divider; }
+
+            VerticalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                padding-top: 2px;
+                padding-bottom: 2px;
+                spacing: 4px;
+
+                Text {
+                    text: "Set priority";
+                    font-family: Theme.font-ui;
+                    font-size: 10.5px;
+                    color: Theme.text-muted;
+                }
+
+                HorizontalLayout {
+                    spacing: 3px;
+                    PriorityChip { label: "Low"; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 0); } }
+                    PriorityChip { label: "Bel"; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 1); } }
+                    PriorityChip { label: "Norm"; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 2); } }
+                    PriorityChip { label: "Abv"; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 3); } }
+                    PriorityChip { label: "High"; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 4); } }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.divider; }
+
+            ContextMenuItem {
+                label: "Open file location";
+                enabled: root.selected-path != "";
+                clicked => {
+                    root.ctx-open = false;
+                    root.open-location(root.selected-path);
+                }
+            }
+            ContextMenuItem {
+                label: "Copy executable path";
+                enabled: root.selected-path != "";
+                clicked => {
+                    root.ctx-open = false;
+                    root.copy-text(root.selected-path, "Copied path");
+                }
+            }
+            ContextMenuItem {
+                label: "Copy PID (" + root.selected-pid + ")";
+                clicked => {
+                    root.ctx-open = false;
+                    root.copy-text(root.selected-pid + "", "Copied PID");
+                }
+            }
+        }
+    }
+}

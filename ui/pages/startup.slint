@@ -1,0 +1,297 @@
+import { Theme } from "../theme.slint";
+import { ListView, Switch } from "std-widgets.slint";
+
+export struct StartupRowData {
+    index: int,
+    name: string,
+    publisher: string,
+    command: string,
+    exe-path: string,
+    source-label: string,
+    enabled: bool,
+    requires-admin: bool,
+}
+
+export component StartupPage inherits Rectangle {
+    in property <[StartupRowData]> rows;
+    in property <int> total-count: 0;
+    in-out property <int> selected-index: -1;
+    in-out property <string> selected-path: "";
+    in property <string> status-message: "";
+    in property <bool> status-is-error: false;
+
+    callback refresh-clicked();
+    callback toggle-entry(int, bool);
+    callback open-location(string);
+
+    background: transparent;
+
+    VerticalLayout {
+        spacing: 10px;
+
+        // Top bar
+        HorizontalLayout {
+            spacing: 8px;
+            height: 34px;
+
+            Rectangle {
+                height: 32px;
+                horizontal-stretch: 1;
+                border-radius: 6px;
+                background: Theme.card-bg;
+                border-width: 1px;
+                border-color: Theme.card-border;
+                y: (parent.height - self.height) / 2;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    Text {
+                        text: root.total-count + " startup items  •  Non-destructive StartupApproved flags";
+                        font-family: Theme.font-ui;
+                        font-size: 11.5px;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            Rectangle {
+                width: 118px;
+                height: 32px;
+                border-radius: 6px;
+                background: root.selected-path != ""
+                    ? (loc-touch.has-hover ? Theme.card-hover : Theme.card-bg)
+                    : transparent;
+                border-width: 1px;
+                border-color: Theme.card-border;
+                opacity: root.selected-path != "" ? 1.0 : 0.45;
+                y: (parent.height - self.height) / 2;
+
+                Text {
+                    text: "Open file location";
+                    font-family: Theme.font-ui;
+                    font-size: 12px;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                loc-touch := TouchArea {
+                    enabled: root.selected-path != "";
+                    mouse-cursor: pointer;
+                    clicked => { root.open-location(root.selected-path); }
+                }
+            }
+
+            Rectangle {
+                width: 82px;
+                height: 32px;
+                border-radius: 6px;
+                background: ref-touch.has-hover ? Theme.card-hover : Theme.card-bg;
+                border-width: 1px;
+                border-color: Theme.card-border;
+                y: (parent.height - self.height) / 2;
+
+                Text {
+                    text: "Refresh";
+                    font-family: Theme.font-ui;
+                    font-size: 12px;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                ref-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.refresh-clicked(); }
+                }
+            }
+        }
+
+        if root.status-message != "" : Rectangle {
+            height: 28px;
+            border-radius: 6px;
+            background: root.status-is-error ? #c42b1c26 : Theme.accent-subtle;
+            border-width: 1px;
+            border-color: root.status-is-error ? #c42b1c55 : Theme.card-border;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    text: root.status-message;
+                    font-family: Theme.font-ui;
+                    font-size: 11.5px;
+                    color: root.status-is-error ? Theme.status-bad : Theme.text-primary;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // Table container
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: 8px;
+            background: Theme.card-bg;
+            border-width: 1px;
+            border-color: Theme.card-border;
+            clip: true;
+
+            VerticalLayout {
+                HorizontalLayout {
+                    height: 32px;
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 8px;
+
+                    Text {
+                        width: 148px;
+                        text: "Name";
+                        font-family: Theme.font-ui;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        width: 118px;
+                        text: "Publisher";
+                        font-family: Theme.font-ui;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        width: 108px;
+                        text: "Source";
+                        font-family: Theme.font-ui;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Command";
+                        font-family: Theme.font-ui;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        width: 60px;
+                        text: "Enabled";
+                        font-family: Theme.font-ui;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: Theme.text-secondary;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.divider;
+                }
+
+                ListView {
+                    vertical-stretch: 1;
+
+                    for row in root.rows : Rectangle {
+                        height: 38px;
+                        background: root.selected-index == row.index
+                            ? Theme.accent-subtle
+                            : row-touch.has-hover
+                                ? Theme.row-hover
+                                : transparent;
+
+                        if root.selected-index == row.index : Rectangle {
+                            x: 0px;
+                            y: 8px;
+                            width: 3px;
+                            height: 22px;
+                            border-radius: 1.5px;
+                            background: Theme.accent;
+                        }
+
+                        row-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.selected-index = row.index;
+                                root.selected-path = row.exe-path;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 8px;
+
+                            Text {
+                                width: 148px;
+                                text: row.name;
+                                font-family: Theme.font-ui;
+                                font-size: 12.5px;
+                                font-weight: 500;
+                                color: row.enabled ? Theme.text-primary : Theme.text-muted;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                width: 118px;
+                                text: row.publisher;
+                                font-family: Theme.font-ui;
+                                font-size: 11.5px;
+                                color: Theme.text-secondary;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                width: 108px;
+                                text: row.source-label;
+                                font-family: Theme.font-ui;
+                                font-size: 11.5px;
+                                color: Theme.text-secondary;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: row.command;
+                                font-family: Theme.font-ui;
+                                font-size: 11.5px;
+                                color: Theme.text-muted;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            HorizontalLayout {
+                                width: 60px;
+                                alignment: end;
+                                Switch {
+                                    checked: row.enabled;
+                                    toggled => {
+                                        root.toggle-entry(row.index, self.checked);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

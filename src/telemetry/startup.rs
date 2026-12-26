@@ -1,0 +1,446 @@
+use std::path::PathBuf;
+
+use crate::platform::integration::is_elevated;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupScope {
+    UserRegistry,
+    MachineRegistry,
+    MachineRegistry32,
+    UserFolder,
+    MachineFolder,
+}
+
+impl StartupScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            StartupScope::UserRegistry => "Registry (HKCU)",
+            StartupScope::MachineRegistry => "Registry (HKLM)",
+            StartupScope::MachineRegistry32 => "Registry (HKLM32)",
+            StartupScope::UserFolder => "Startup Folder",
+            StartupScope::MachineFolder => "Common Startup",
+        }
+    }
+
+    pub fn requires_elevation(self) -> bool {
+        matches!(
+            self,
+            StartupScope::MachineRegistry
+                | StartupScope::MachineRegistry32
+                | StartupScope::MachineFolder
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StartupEntry {
+    pub name: String,
+    pub publisher: String,
+    pub command: String,
+    pub exe_path: String,
+    pub source_label: String,
+    pub scope: StartupScope,
+    pub enabled: bool,
+    pub requires_admin: bool,
+}
+
+/// Decodes Windows' `Explorer\StartupApproved` binary flag.
+/// Standard Windows 10/11 rule: even first byte (e.g. 0x02, 0x06) = Enabled;
+/// odd first byte (e.g. 0x03) = Disabled. Missing value defaults to Enabled.
+pub fn decode_startup_approved(bytes: Option<&[u8]>) -> bool {
+    match bytes {
+        Some(b) if !b.is_empty() => (b[0] & 1) == 0,
+        _ => true,
+    }
+}
+
+/// Encodes a 12-byte non-destructive `StartupApproved` toggle buffer.
+pub fn encode_startup_approved(enabled: bool, filetime_100ns: u64) -> [u8; 12] {
+    let mut buf = [0u8; 12];
+    if enabled {
+        buf[0] = 0x02;
+    } else {
+        buf[0] = 0x03;
+        buf[4..12].copy_from_slice(&filetime_100ns.to_le_bytes());
+    }
+    buf
+}
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::ffi::c_void;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, FILETIME};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY,
+        RRF_RT_REG_BINARY,
+    };
+    use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+
+    const HKCU_RUN: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    const HKLM_RUN: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    const HKLM_RUN32: &str = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
+
+    const APPROVED_RUN: &str =
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    const APPROVED_RUN32: &str =
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32";
+    const APPROVED_FOLDER: &str =
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder";
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn current_filetime_u64() -> u64 {
+        unsafe {
+            let ft: FILETIME = GetSystemTimeAsFileTime();
+            ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+        }
+    }
+
+    fn read_approved_flag(root: HKEY, approved_subkey: &str, name: &str) -> bool {
+        let sub_w = to_wide(approved_subkey);
+        let name_w = to_wide(name);
+        let mut buf = [0u8; 32];
+        let mut size = buf.len() as u32;
+        let ok = unsafe {
+            RegGetValueW(
+                root,
+                PCWSTR(sub_w.as_ptr()),
+                PCWSTR(name_w.as_ptr()),
+                RRF_RT_REG_BINARY,
+                None,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                Some(&mut size),
+            )
+            .is_ok()
+        };
+        if ok && size > 0 {
+            decode_startup_approved(Some(&buf[..size as usize]))
+        } else {
+            true
+        }
+    }
+
+    fn write_approved_flag(
+        root: HKEY,
+        approved_subkey: &str,
+        name: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let sub_w = to_wide(approved_subkey);
+        let name_w = to_wide(name);
+        let data = encode_startup_approved(enabled, current_filetime_u64());
+        unsafe {
+            let mut key = HKEY::default();
+            RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), None, KEY_SET_VALUE, &mut key)
+                .ok()
+                .map_err(|_| format!("Cannot open StartupApproved key ({approved_subkey})."))?;
+            let status = RegSetValueExW(
+                key,
+                PCWSTR(name_w.as_ptr()),
+                None,
+                REG_BINARY,
+                Some(&data),
+            );
+            let _ = RegCloseKey(key);
+            status
+                .ok()
+                .map_err(|e| format!("Failed to update StartupApproved flag: {e}"))
+        }
+    }
+
+    fn enum_run_key(
+        root: HKEY,
+        run_subkey: &str,
+        approved_subkey: &str,
+        scope: StartupScope,
+        out: &mut Vec<StartupEntry>,
+    ) {
+        let sub_w = to_wide(run_subkey);
+        unsafe {
+            let mut key = HKEY::default();
+            if RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), None, KEY_READ, &mut key).is_err() {
+                return;
+            }
+            let mut idx = 0u32;
+            loop {
+                let mut name_buf = [0u16; 512];
+                let mut name_len = name_buf.len() as u32;
+                let mut val_type = 0u32;
+                let mut data_buf = [0u8; 2048];
+                let mut data_len = data_buf.len() as u32;
+
+                let res = RegEnumValueW(
+                    key,
+                    idx,
+                    Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
+                    &mut name_len,
+                    None,
+                    Some(&mut val_type),
+                    Some(data_buf.as_mut_ptr()),
+                    Some(&mut data_len),
+                );
+                if res.is_err() {
+                    if res == ERROR_NO_MORE_ITEMS {
+                        break;
+                    }
+                    break;
+                }
+                idx += 1;
+
+                let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                if name.is_empty() {
+                    continue;
+                }
+                let u16_count = (data_len as usize) / 2;
+                let mut wide = Vec::with_capacity(u16_count);
+                for chunk in data_buf[..u16_count * 2].chunks_exact(2) {
+                    wide.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+                }
+                let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+                let command = String::from_utf16_lossy(&wide[..end]);
+                let enabled = read_approved_flag(root, approved_subkey, &name);
+                let exe_path = extract_exe_path(&command);
+                let publisher = query_publisher(&exe_path);
+
+                out.push(StartupEntry {
+                    name,
+                    publisher,
+                    command,
+                    exe_path,
+                    source_label: scope.label().into(),
+                    scope,
+                    enabled,
+                    requires_admin: scope.requires_elevation(),
+                });
+            }
+            let _ = RegCloseKey(key);
+        }
+    }
+
+    fn enum_startup_folder(
+        folder: PathBuf,
+        root: HKEY,
+        scope: StartupScope,
+        out: &mut Vec<StartupEntry>,
+    ) {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            return;
+        };
+        for item in entries.flatten() {
+            let path = item.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if file_name.eq_ignore_ascii_case("desktop.ini") {
+                continue;
+            }
+            let enabled = read_approved_flag(root, APPROVED_FOLDER, file_name);
+            let cmd = path.to_string_lossy().into_owned();
+            let publisher = query_publisher(&cmd);
+            out.push(StartupEntry {
+                name: file_name.to_string(),
+                publisher,
+                exe_path: cmd.clone(),
+                command: cmd,
+                source_label: scope.label().into(),
+                scope,
+                enabled,
+                requires_admin: scope.requires_elevation(),
+            });
+        }
+    }
+
+    fn query_publisher(path: &str) -> String {
+        use std::ffi::c_void;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+        };
+
+        if path.is_empty() || !std::path::Path::new(path).exists() {
+            return "—".into();
+        }
+        let path_w = to_wide(path);
+        unsafe {
+            let mut handle = 0u32;
+            let size = GetFileVersionInfoSizeW(PCWSTR(path_w.as_ptr()), Some(&mut handle));
+            if size == 0 || size > 128 * 1024 {
+                return "—".into();
+            }
+            let mut buf = vec![0u8; size as usize];
+            if GetFileVersionInfoW(
+                PCWSTR(path_w.as_ptr()),
+                Some(0),
+                size,
+                buf.as_mut_ptr() as *mut c_void,
+            )
+            .is_err()
+            {
+                return "—".into();
+            }
+            let mut trans_ptr: *mut c_void = std::ptr::null_mut();
+            let mut trans_len = 0u32;
+            let mut lang_cp = (0x0409u16, 0x04B0u16);
+            let trans_q = to_wide(r"\VarFileInfo\Translation");
+            if VerQueryValueW(
+                buf.as_ptr() as *const c_void,
+                PCWSTR(trans_q.as_ptr()),
+                &mut trans_ptr,
+                &mut trans_len,
+            )
+            .as_bool()
+                && !trans_ptr.is_null()
+                && trans_len >= 4
+            {
+                let pair = std::slice::from_raw_parts(trans_ptr as *const u16, 2);
+                lang_cp = (pair[0], pair[1]);
+            }
+
+            let sub = format!(
+                r"\StringFileInfo\{:04x}{:04x}\CompanyName",
+                lang_cp.0, lang_cp.1
+            );
+            let sub_w = to_wide(&sub);
+            let mut val_ptr: *mut c_void = std::ptr::null_mut();
+            let mut val_len = 0u32;
+            if VerQueryValueW(
+                buf.as_ptr() as *const c_void,
+                PCWSTR(sub_w.as_ptr()),
+                &mut val_ptr,
+                &mut val_len,
+            )
+            .as_bool()
+                && !val_ptr.is_null()
+                && val_len > 0
+            {
+                let slice = std::slice::from_raw_parts(val_ptr as *const u16, val_len as usize);
+                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                let name = String::from_utf16_lossy(&slice[..end]).trim().to_string();
+                if !name.is_empty() {
+                    return name;
+                }
+            }
+            "—".into()
+        }
+    }
+
+    pub fn list_startup_entries() -> Vec<StartupEntry> {
+        let mut out = Vec::new();
+        enum_run_key(
+            HKEY_CURRENT_USER,
+            HKCU_RUN,
+            APPROVED_RUN,
+            StartupScope::UserRegistry,
+            &mut out,
+        );
+        enum_run_key(
+            HKEY_LOCAL_MACHINE,
+            HKLM_RUN,
+            APPROVED_RUN,
+            StartupScope::MachineRegistry,
+            &mut out,
+        );
+        enum_run_key(
+            HKEY_LOCAL_MACHINE,
+            HKLM_RUN32,
+            APPROVED_RUN32,
+            StartupScope::MachineRegistry32,
+            &mut out,
+        );
+
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let user_dir = PathBuf::from(appdata)
+                .join(r"Microsoft\Windows\Start Menu\Programs\Startup");
+            enum_startup_folder(user_dir, HKEY_CURRENT_USER, StartupScope::UserFolder, &mut out);
+        }
+        if let Some(progdata) = std::env::var_os("ProgramData") {
+            let common_dir = PathBuf::from(progdata)
+                .join(r"Microsoft\Windows\Start Menu\Programs\Startup");
+            enum_startup_folder(
+                common_dir,
+                HKEY_LOCAL_MACHINE,
+                StartupScope::MachineFolder,
+                &mut out,
+            );
+        }
+
+        out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        out
+    }
+
+    pub fn set_startup_enabled(scope: StartupScope, name: &str, enabled: bool) -> Result<(), String> {
+        if scope.requires_elevation() && !is_elevated() {
+            return Err("Administrator rights required to change machine-wide startup apps.".into());
+        }
+        let (root, approved_subkey) = match scope {
+            StartupScope::UserRegistry => (HKEY_CURRENT_USER, APPROVED_RUN),
+            StartupScope::MachineRegistry => (HKEY_LOCAL_MACHINE, APPROVED_RUN),
+            StartupScope::MachineRegistry32 => (HKEY_LOCAL_MACHINE, APPROVED_RUN32),
+            StartupScope::UserFolder => (HKEY_CURRENT_USER, APPROVED_FOLDER),
+            StartupScope::MachineFolder => (HKEY_LOCAL_MACHINE, APPROVED_FOLDER),
+        };
+        write_approved_flag(root, approved_subkey, name, enabled)
+    }
+}
+
+pub fn extract_exe_path(command: &str) -> String {
+    let (file, _) = crate::telemetry::processes::split_command_line(command);
+    file.trim_matches('"').to_string()
+}
+
+pub fn list_startup_entries() -> Vec<StartupEntry> {
+    #[cfg(windows)]
+    {
+        win::list_startup_entries()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn set_startup_enabled(scope: StartupScope, name: &str, enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win::set_startup_enabled(scope, name, enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (scope, name, enabled);
+        Err("Startup management is Windows-only.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_startup_approved_flags() {
+        assert!(decode_startup_approved(None));
+        assert!(decode_startup_approved(Some(&[0x02, 0, 0, 0])));
+        assert!(decode_startup_approved(Some(&[0x06, 0, 0, 0])));
+        assert!(!decode_startup_approved(Some(&[0x03, 0, 0, 0])));
+        assert!(!decode_startup_approved(Some(&[0x01, 0, 0, 0])));
+    }
+
+    #[test]
+    fn encodes_reversible_startup_approved_bytes() {
+        let on = encode_startup_approved(true, 123456);
+        assert!(decode_startup_approved(Some(&on)));
+        assert_eq!(on.len(), 12);
+
+        let off = encode_startup_approved(false, 987654321);
+        assert!(!decode_startup_approved(Some(&off)));
+        let stored_ts = u64::from_le_bytes(off[4..12].try_into().unwrap());
+        assert_eq!(stored_ts, 987654321);
+    }
+}

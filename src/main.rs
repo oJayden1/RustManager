@@ -1,0 +1,1658 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app_info;
+mod cli;
+mod config;
+mod platform;
+mod telemetry;
+
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use slint::winit_030::winit::event::WindowEvent;
+use slint::winit_030::winit::window::WindowAttributes;
+use slint::winit_030::{EventResult, WinitWindowAccessor};
+use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+use crate::app_info::{protected_install_path, APP_NAME, APP_VERSION};
+use crate::cli::{should_relaunch_elevated, CliArgs};
+use crate::config::{ActiveTab, Config, StartupPrivilege, ThemeMode, ThemePreset};
+use crate::platform::integration::{self, IfeoStatus};
+use crate::platform::single_instance::{InstanceAcquisition, IpcCommand, PrimaryInstance};
+use crate::platform::win32_style;
+use crate::telemetry::processes::{
+    self, format_bytes, format_rate, ProcessPriority, ProcessSortColumn,
+};
+use crate::telemetry::sensors::{format_mbps, format_uptime, PerfSnapshot};
+use crate::telemetry::services::{self, ServiceAction, ServiceEntry, ServiceFilter};
+use crate::telemetry::startup::{self, StartupEntry};
+use crate::telemetry::{StatusBarSummary, TelemetrySnapshot, TelemetryWorker, WorkerCommand};
+
+slint::include_modules!();
+
+fn theme_mode_label(mode: ThemeMode) -> &'static str {
+    match mode {
+        ThemeMode::System => "System",
+        ThemeMode::Dark => "Dark",
+        ThemeMode::Light => "Light",
+    }
+}
+
+fn next_theme_mode(mode: ThemeMode) -> ThemeMode {
+    match mode {
+        ThemeMode::System => ThemeMode::Dark,
+        ThemeMode::Dark => ThemeMode::Light,
+        ThemeMode::Light => ThemeMode::System,
+    }
+}
+
+/// Zero-dependency Win32 clipboard writer (UTF-16 `CF_UNICODETEXT`).
+#[cfg(windows)]
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    // Clipboard functions live under Win32_System_DataExchange / User32; invoke cleanly via powershell? No — never spawn!
+    // Use tiny direct user32 externs so we keep zero extra windows feature churn.
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd: *mut core::ffi::c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, hmem: HGLOBAL) -> HANDLE;
+        fn CloseClipboard() -> i32;
+    }
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err("Could not open clipboard.".into());
+        }
+        let _ = EmptyClipboard();
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
+            let _ = CloseClipboard();
+            return Err("Clipboard allocation failed.".into());
+        };
+        let dst = GlobalLock(hmem) as *mut u16;
+        if !dst.is_null() {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            let _ = GlobalUnlock(hmem);
+            let _ = SetClipboardData(CF_UNICODETEXT, hmem);
+        }
+        let _ = CloseClipboard();
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn copy_to_clipboard(_text: &str) -> Result<(), String> {
+    Err("Clipboard is Windows-only.".into())
+}
+
+/// Loads the embedded custom app icon (Win32 resource ID 1) for the system tray.
+fn load_tray_icon() -> Icon {
+    #[cfg(windows)]
+    {
+        if let Ok(icon) = Icon::from_resource(1, None) {
+            return icon;
+        }
+    }
+    if let Ok(icon) = Icon::from_path(r"assets\icon.ico", None) {
+        return icon;
+    }
+    // Last-resort 16x16 solid accent RGBA fallback so missing resource never panics.
+    let mut rgba = vec![0u8; 16 * 16 * 4];
+    for px in rgba.chunks_exact_mut(4) {
+        px.copy_from_slice(&[138, 108, 240, 255]);
+    }
+    Icon::from_rgba(rgba, 16, 16).expect("valid fallback tray icon")
+}
+
+fn error_log_path() -> std::path::PathBuf {
+    Config::config_path()
+        .parent()
+        .map(|p| p.join("last_error.log"))
+        .unwrap_or_else(|| std::path::PathBuf::from("last_error.log"))
+}
+
+fn append_diag_log(line: &str) {
+    let path = error_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn write_fatal_log_and_alert(title: &str, details: &str) {
+    let path = error_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, details);
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let body = format!("{details}\n\nLog saved to:\n{}", path.display());
+        let body_w: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+        let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                PCWSTR(body_w.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("{title}: {details}");
+    }
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".into());
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "Unexpected panic".into()
+        };
+        write_fatal_log_and_alert(
+            &format!("{APP_NAME} — Startup Error"),
+            &format!("{APP_NAME} v{APP_VERSION} panicked at {loc}:\n{msg}"),
+        );
+    }));
+}
+
+fn sync_theme_and_dwm(ui: &AppWindow, cfg: &Config) -> win32_style::ResolvedPalette {
+    let sys_style = win32_style::detect_system_style(cfg.theme);
+    let palette = win32_style::resolve_palette(cfg, sys_style);
+    let use_mica = cfg.use_mica && palette.mica_supported;
+
+    let theme = ui.global::<Theme>();
+    theme.set_is_dark(palette.is_dark);
+    theme.set_use_mica(use_mica);
+    theme.set_use_amoled(palette.use_amoled);
+    theme.set_accent(palette.accent.to_slint());
+    theme.set_accent_hover(palette.accent_hover.to_slint());
+    theme.set_accent_pressed(palette.accent_pressed.to_slint());
+    theme.set_accent_subtle(palette.accent.with_alpha(if palette.is_dark { 0x2a } else { 0x1c }));
+    theme.set_on_accent(palette.on_accent.to_slint());
+
+    ui.set_mica_supported(palette.mica_supported);
+    ui.set_windows_build(palette.windows_build as i32);
+    ui.set_use_mica(use_mica);
+    ui.set_theme_label(theme_mode_label(cfg.theme).into());
+    ui.set_theme_preset_index(cfg.theme_preset.as_index());
+    ui.set_refresh_ms(cfg.refresh_interval_ms as i32);
+    ui.set_custom_hue(cfg.custom_hue);
+    ui.set_custom_sat(cfg.custom_sat);
+    ui.set_custom_light(cfg.custom_light);
+    ui.set_custom_hex(
+        win32_style::RgbColor::from_hsl(cfg.custom_hue, cfg.custom_sat, cfg.custom_light)
+            .to_hex()
+            .into(),
+    );
+    ui.set_system_accent_hex(palette.accent.to_hex().into());
+
+    win32_style::apply_window_style(ui.window(), palette, use_mica);
+    win32_style::apply_window_icon(ui.window());
+    win32_style::set_always_on_top(ui.window(), cfg.always_on_top);
+    palette
+}
+
+fn sync_integration_state(ui: &AppWindow, cfg: &Config) {
+    let ifeo = integration::get_ifeo_status();
+    ui.set_is_elevated(integration::is_elevated());
+    ui.set_run_as_admin(cfg.run_as_admin);
+    ui.set_startup_task_enabled(integration::is_startup_task_enabled());
+    ui.set_startup_task_elevated(cfg.startup_privilege == StartupPrivilege::Elevated);
+    let pf = protected_install_path();
+    ui.set_protected_path_text(pf.to_string_lossy().into_owned().into());
+    ui.set_installed_in_pf(pf.is_file());
+    ui.set_ifeo_status_label(ifeo.label().into());
+    ui.set_ifeo_is_rustmanager(matches!(ifeo, IfeoStatus::RustManager(_)));
+    ui.set_manual_revert_cmd(integration::MANUAL_REVERT_COMMAND.into());
+}
+
+fn format_opt_temp(t: Option<f32>) -> String {
+    t.map(|v| format!("{:.0}°C", v.round()))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn format_opt_watts(w: Option<f32>) -> String {
+    w.map(|v| format!("{v:.1} W"))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn format_opt_ghz(g: Option<f32>) -> String {
+    g.map(|v| format!("{v:.2} GHz"))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn format_opt_mhz(m: Option<u32>) -> String {
+    m.map(|v| format!("{v} MHz"))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn apply_summary_bar(ui: &AppWindow, s: &StatusBarSummary) {
+    ui.set_bar_cpu(format!("{:.0}%", s.cpu_pct).into());
+    ui.set_bar_cpu_temp(format_opt_temp(s.cpu_temp_c).into());
+    if s.mem_total_bytes > 0 {
+        ui.set_bar_ram(
+            format!(
+                "{} / {}",
+                format_bytes(s.mem_used_bytes),
+                format_bytes(s.mem_total_bytes)
+            )
+            .into(),
+        );
+    }
+    ui.set_bar_gpu(format!("{:.0}%", s.gpu_pct).into());
+    ui.set_bar_gpu_temp(format_opt_temp(s.gpu_temp_c).into());
+}
+
+fn perf_snapshot_to_slint(p: &PerfSnapshot) -> PerfData {
+    let drive_temps_text = if p.drive_temps.is_empty() {
+        "—".into()
+    } else {
+        p.drive_temps
+            .iter()
+            .map(|d| format!("{} — {}°C", d.name, d.temp_c))
+            .collect::<Vec<_>>()
+            .join("  •  ")
+    };
+
+    let format_gpu = |g: &crate::telemetry::sensors::GpuSnapshot| {
+        let vram = if g.vram_total_bytes > 0 {
+            format!(
+                "{} / {}",
+                format_bytes(g.vram_used_bytes),
+                format_bytes(g.vram_total_bytes)
+            )
+        } else {
+            "—".into()
+        };
+        let fan = match (g.fan_pct, g.fan_rpm) {
+            (Some(pct), Some(rpm)) => format!("{pct}% ({rpm} RPM)"),
+            (Some(pct), None) => format!("{pct}%"),
+            (None, Some(rpm)) => format!("{rpm} RPM"),
+            (None, None) => "—".into(),
+        };
+        let vendor = if g.vendor.is_empty() {
+            "GPU".into()
+        } else {
+            g.vendor.clone()
+        };
+        (vram, fan, vendor)
+    };
+
+    let (g0_vram, g0_fan, g0_vendor) = format_gpu(&p.gpu0);
+    let g1_ref = p.gpu1.as_ref();
+    let (g1_vram, g1_fan, g1_vendor) = match g1_ref {
+        Some(g) => format_gpu(g),
+        None => ("—".into(), "—".into(), "GPU".into()),
+    };
+
+    let mut sensors = Vec::new();
+    if p.gpu0.nvml_active || g1_ref.map(|g| g.nvml_active).unwrap_or(false) {
+        sensors.push("NVML");
+    }
+    if p.hwinfo_active {
+        sensors.push("HWiNFO SM2");
+    }
+    if p.pawnio_detected {
+        sensors.push("PawnIO");
+    }
+    if !p.drive_temps.is_empty() {
+        sensors.push("NVMe IOCTL");
+    }
+    let sensor_status_text = if sensors.is_empty() {
+        "Sensors: DXGI / PDH".into()
+    } else {
+        format!("Sensors: {}", sensors.join(" • "))
+    };
+
+    PerfData {
+        cpu_brand: p.cpu_brand.clone().into(),
+        cpu_util_text: format!("{:.1}%", p.cpu_util_pct).into(),
+        cpu_clock_text: format_opt_ghz(p.cpu_clock_ghz).into(),
+        cpu_base_text: format_opt_ghz(p.cpu_base_ghz).into(),
+        cpu_temp_text: format_opt_temp(p.cpu_temp_c).into(),
+        cpu_power_text: format_opt_watts(p.cpu_power_w).into(),
+        cpu_temp_source: p.cpu_temp_source.clone().into(),
+        cpu_sensor_status: p.cpu_sensor_status.clone().into(),
+        cpu_cores_text: format!("{}C / {}T", p.cpu_cores_physical, p.cpu_cores_logical).into(),
+        cpu_processes_text: p.process_count.to_string().into(),
+        cpu_threads_text: p.threads_count.to_string().into(),
+        cpu_handles_text: p.handles_count.to_string().into(),
+        uptime_text: format_uptime(p.uptime_secs).into(),
+        cpu_line: p.cpu_history_line.clone().into(),
+        cpu_fill: p.cpu_history_fill.clone().into(),
+
+        mem_util_text: format!("{:.0}%", p.mem_util_pct).into(),
+        mem_util_ratio: (p.mem_util_pct / 100.0).clamp(0.0, 1.0),
+        mem_used_text: format_bytes(p.mem_used_bytes).into(),
+        mem_total_text: format_bytes(p.mem_total_bytes).into(),
+        mem_avail_text: format_bytes(p.mem_avail_bytes).into(),
+        mem_commit_text: format!(
+            "{} / {}",
+            format_bytes(p.mem_commit_used_bytes),
+            format_bytes(p.mem_commit_total_bytes)
+        )
+        .into(),
+        mem_speed_text: p
+            .mem_speed_mts
+            .map(|m| format!("{m} MT/s"))
+            .unwrap_or_else(|| "—".into())
+            .into(),
+        mem_line: p.mem_history_line.clone().into(),
+        mem_fill: p.mem_history_fill.clone().into(),
+
+        gpu0_name: p.gpu0.name.clone().into(),
+        gpu0_vendor: g0_vendor.into(),
+        gpu0_util_text: format!("{:.0}%", p.gpu0.util_pct).into(),
+        gpu0_vram_text: g0_vram.into(),
+        gpu0_temp_text: format_opt_temp(p.gpu0.temp_c).into(),
+        gpu0_hotspot_text: format_opt_temp(p.gpu0.hotspot_temp_c).into(),
+        gpu0_core_clock_text: format_opt_mhz(p.gpu0.core_clock_mhz).into(),
+        gpu0_mem_clock_text: format_opt_mhz(p.gpu0.mem_clock_mhz).into(),
+        gpu0_power_text: format_opt_watts(p.gpu0.power_watts).into(),
+        gpu0_fan_text: g0_fan.into(),
+        gpu0_line: p.gpu0_history_line.clone().into(),
+        gpu0_fill: p.gpu0_history_fill.clone().into(),
+
+        gpu1_present: g1_ref.is_some(),
+        gpu1_name: g1_ref.map(|g| g.name.clone()).unwrap_or_default().into(),
+        gpu1_vendor: g1_vendor.into(),
+        gpu1_util_text: g1_ref
+            .map(|g| format!("{:.0}%", g.util_pct))
+            .unwrap_or_else(|| "—".into())
+            .into(),
+        gpu1_vram_text: g1_vram.into(),
+        gpu1_temp_text: format_opt_temp(g1_ref.and_then(|g| g.temp_c)).into(),
+        gpu1_hotspot_text: format_opt_temp(g1_ref.and_then(|g| g.hotspot_temp_c)).into(),
+        gpu1_core_clock_text: format_opt_mhz(g1_ref.and_then(|g| g.core_clock_mhz)).into(),
+        gpu1_mem_clock_text: format_opt_mhz(g1_ref.and_then(|g| g.mem_clock_mhz)).into(),
+        gpu1_power_text: format_opt_watts(g1_ref.and_then(|g| g.power_watts)).into(),
+        gpu1_fan_text: g1_fan.into(),
+        gpu1_line: p.gpu1_history_line.clone().into(),
+        gpu1_fill: p.gpu1_history_fill.clone().into(),
+
+        disk_active_text: format!("{:.0}%", p.disk_active_pct).into(),
+        disk_read_text: format_rate(p.disk_read_bps).into(),
+        disk_write_text: format_rate(p.disk_write_bps).into(),
+        drive_temps_text: drive_temps_text.into(),
+        disk_line: p.disk_history_line.clone().into(),
+        disk_fill: p.disk_history_fill.clone().into(),
+
+        net_adapter_name: p.net_adapter_name.clone().into(),
+        net_ip_text: p.net_ip_v4.clone().into(),
+        net_recv_text: format_mbps(p.net_recv_bps).into(),
+        net_send_text: format_mbps(p.net_send_bps).into(),
+        net_line: p.net_history_line.clone().into(),
+        net_fill: p.net_history_fill.clone().into(),
+
+        sensor_status_text: sensor_status_text.into(),
+    }
+}
+
+/// Updates an existing `ModelRc` backed by `VecModel` in-place so `ListView` keeps scroll position & selection.
+fn sync_model_rc<T: Clone + 'static>(model_rc: &ModelRc<T>, next: Vec<T>) {
+    if let Some(model) = model_rc.as_any().downcast_ref::<VecModel<T>>() {
+        let cur_len = model.row_count();
+        let new_len = next.len();
+        let common = cur_len.min(new_len);
+        for (i, item) in next.into_iter().enumerate() {
+            if i < common {
+                model.set_row_data(i, item);
+            } else {
+                model.push(item);
+            }
+        }
+        while model.row_count() > new_len {
+            model.remove(model.row_count() - 1);
+        }
+    }
+}
+
+thread_local! {
+    static AOT_MENU_ITEM: std::cell::RefCell<Option<CheckMenuItem>> = const { std::cell::RefCell::new(None) };
+    static TRAY_ICON: std::cell::RefCell<Option<TrayIcon>> = const { std::cell::RefCell::new(None) };
+}
+
+fn show_window(
+    ui: &AppWindow,
+    cfg: &Config,
+    worker: &TelemetryWorker,
+    tab: Option<ActiveTab>,
+) {
+    if let Some(t) = tab {
+        ui.set_active_tab(t.as_index());
+        worker.send(WorkerCommand::SetActiveTab(t));
+    }
+    let _ = ui.show();
+    let _ = sync_theme_and_dwm(ui, cfg);
+    win32_style::restore_and_focus(ui.window(), cfg.always_on_top);
+    worker.send(WorkerCommand::SetVisible(true));
+    worker.send(WorkerCommand::RefreshOnce);
+}
+
+fn hide_window(ui: &AppWindow, worker: &TelemetryWorker) {
+    worker.send(WorkerCommand::SetVisible(false));
+    let _ = ui.hide();
+    win32_style::trim_working_set();
+}
+
+fn main() {
+    install_panic_hook();
+    if let Err(err) = run() {
+        write_fatal_log_and_alert(
+            &format!("{APP_NAME} — Startup Error"),
+            &format!("{APP_NAME} v{APP_VERSION} failed to start:\n{err}"),
+        );
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args = CliArgs::parse_from_env();
+    let diag = |stage: &str| {
+        if args.diag {
+            append_diag_log(&format!(
+                "[pid={} elevated={}] {stage}",
+                std::process::id(),
+                integration::is_elevated()
+            ));
+        }
+    };
+    diag("startup");
+
+    // Emergency CLI revert for IFEO taskmgr.exe override.
+    if args.restore_taskmgr {
+        let mut cfg = Config::load();
+        if !integration::is_elevated() {
+            let _ = integration::relaunch_elevated(&["--restore-taskmgr"]);
+            return Ok(());
+        }
+        let _ = integration::disable_ifeo_override(&mut cfg);
+        return Ok(());
+    }
+
+    // CLI protected install to C:\Program Files\RustManager\RustManager.exe (+ Start Menu shortcut).
+    if args.install_program_files {
+        if !integration::is_elevated() {
+            let _ = integration::relaunch_elevated(&["--install-program-files"]);
+            return Ok(());
+        }
+        let _ = integration::install_to_program_files();
+        return Ok(());
+    }
+
+    // Explicit cleanup helper for removing the all-users Start Menu shortcut.
+    if args.remove_start_menu_shortcut {
+        if !integration::is_elevated() {
+            let _ = integration::relaunch_elevated(&["--remove-start-menu-shortcut"]);
+            return Ok(());
+        }
+        let _ = integration::remove_start_menu_shortcut();
+        return Ok(());
+    }
+
+    if args.quit {
+        let _ = PrimaryInstance::send_external(&IpcCommand::Quit);
+        return Ok(());
+    }
+
+    let initial_cfg = Config::load();
+    diag("config_loaded");
+
+    // Acquire single-instance guard BEFORE any UAC relaunch so waking an already-running
+    // elevated tray instance from Explorer/Start Menu never triggers a redundant UAC prompt.
+    let mut primary = match PrimaryInstance::acquire_or_signal(IpcCommand::Show(args.tab))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+    {
+        InstanceAcquisition::SecondarySent => return Ok(()),
+        InstanceAcquisition::Primary(p) => p,
+    };
+    diag("single_instance_primary");
+
+    // Optional "Always Run as Administrator" relaunch with strict loop guard.
+    if should_relaunch_elevated(initial_cfg.run_as_admin, integration::is_elevated(), &args) {
+        let mut fwd = Vec::new();
+        if args.minimized {
+            fwd.push("--minimized");
+        }
+        if let Some(tab) = args.tab {
+            fwd.push("--tab");
+            fwd.push(tab.as_str());
+        }
+        // Release primary mutex before launching the elevated child.
+        drop(primary);
+        if integration::relaunch_elevated(&fwd).is_ok() {
+            return Ok(());
+        }
+        // User cancelled UAC or launch failed — re-acquire and continue unelevated.
+        primary = match PrimaryInstance::acquire_or_signal(IpcCommand::Show(args.tab))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+        {
+            InstanceAcquisition::SecondarySent => return Ok(()),
+            InstanceAcquisition::Primary(p) => p,
+        };
+    }
+
+    let start_minimized = args.minimized || initial_cfg.start_minimized;
+    let initial_tab = args.tab.unwrap_or(initial_cfg.default_tab);
+
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .with_winit_window_attributes_hook(move |attrs: WindowAttributes| {
+            attrs.with_transparent(true).with_visible(!start_minimized)
+        })
+        .select()?;
+
+    let ui = AppWindow::new()?;
+    diag("window_created");
+    ui.set_app_name(APP_NAME.into());
+    ui.set_app_version(APP_VERSION.into());
+    ui.set_active_tab(initial_tab.as_index());
+    ui.set_nav_collapsed(initial_cfg.nav_collapsed);
+    ui.set_pin_on_top(initial_cfg.always_on_top);
+    ui.set_close_to_tray(initial_cfg.close_to_tray);
+    ui.set_process_grouped(initial_cfg.group_processes_by_app);
+
+    // Persistent VecModels so refresh preserves scroll position & selection.
+    let proc_model = Rc::new(VecModel::<ProcessRowData>::default());
+    ui.set_process_rows(ModelRc::from(proc_model.clone()));
+    let startup_model = Rc::new(VecModel::<StartupRowData>::default());
+    ui.set_startup_rows(ModelRc::from(startup_model.clone()));
+    let service_model = Rc::new(VecModel::<ServiceRowData>::default());
+    ui.set_service_rows(ModelRc::from(service_model.clone()));
+
+    let cfg = Arc::new(Mutex::new(initial_cfg.clone()));
+
+    let ui_weak_worker = ui.as_weak();
+    let worker = Arc::new(TelemetryWorker::spawn(
+        !start_minimized,
+        initial_tab,
+        Duration::from_millis(initial_cfg.refresh_interval_ms),
+        initial_cfg.group_processes_by_app,
+        move |snapshot: TelemetrySnapshot| {
+            let weak = ui_weak_worker.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    apply_summary_bar(&ui, &snapshot.summary);
+                    ui.set_process_total_count(snapshot.total_process_count as i32);
+
+                    if let Some(procs) = snapshot.processes {
+                        let mapped: Vec<ProcessRowData> = procs
+                            .into_iter()
+                            .map(|p| ProcessRowData {
+                                pid: p.pid as i32,
+                                name: p.name.into(),
+                                status: p.status.into(),
+                                cpu_text: format!("{:.1}%", p.cpu_pct).into(),
+                                mem_text: format_bytes(p.memory_bytes).into(),
+                                disk_text: format_rate(p.disk_bps).into(),
+                                gpu_text: if p.gpu_pct >= 0.1 {
+                                    format!("{:.1}%", p.gpu_pct).into()
+                                } else {
+                                    "0%".into()
+                                },
+                                exe_path: p.exe_path.into(),
+                                cpu_high: p.cpu_pct >= 5.0,
+                                group_count: p.group_count as i32,
+                            })
+                            .collect();
+                        sync_model_rc(&ui.get_process_rows(), mapped);
+                    }
+
+                    if let Some(perf) = snapshot.perf {
+                        ui.set_perf_data(perf_snapshot_to_slint(&perf));
+                    }
+                }
+            });
+        },
+    ));
+
+    let _palette = {
+        let guard = cfg.lock().unwrap();
+        sync_integration_state(&ui, &guard);
+        diag("integration_synced");
+        let p = sync_theme_and_dwm(&ui, &guard);
+        diag("theme_synced");
+        p
+    };
+
+    // Native system tray icon & context menu
+    let tray_menu = Menu::new();
+    let item_open = MenuItem::new(format!("Open {APP_NAME}"), true, None);
+    let item_processes = MenuItem::new("Processes", true, None);
+    let item_performance = MenuItem::new("Performance", true, None);
+    let item_aot = CheckMenuItem::new("Always on Top", true, initial_cfg.always_on_top, None);
+    let item_restore_tm = MenuItem::new("Restore Default Task Manager", true, None);
+    let item_quit = MenuItem::new(format!("Quit {APP_NAME}"), true, None);
+    tray_menu.append(&item_open)?;
+    tray_menu.append(&PredefinedMenuItem::separator())?;
+    tray_menu.append(&item_processes)?;
+    tray_menu.append(&item_performance)?;
+    tray_menu.append(&item_aot)?;
+    tray_menu.append(&PredefinedMenuItem::separator())?;
+    tray_menu.append(&item_restore_tm)?;
+    tray_menu.append(&PredefinedMenuItem::separator())?;
+    tray_menu.append(&item_quit)?;
+
+    let tray_icon = TrayIconBuilder::new()
+        .with_tooltip(APP_NAME)
+        .with_icon(load_tray_icon())
+        .with_menu(Box::new(tray_menu))
+        .with_menu_on_left_click(false)
+        .build()?;
+    TRAY_ICON.with(|slot| *slot.borrow_mut() = Some(tray_icon));
+    diag("tray_ready");
+
+    let id_open = item_open.id().clone();
+    let id_processes = item_processes.id().clone();
+    let id_performance = item_performance.id().clone();
+    let id_aot = item_aot.id().clone();
+    let id_restore_tm = item_restore_tm.id().clone();
+    let id_quit = item_quit.id().clone();
+    AOT_MENU_ITEM.with(|slot| *slot.borrow_mut() = Some(item_aot.clone()));
+
+    {
+        let weak = ui.as_weak();
+        let worker_c = Arc::clone(&worker);
+        let cfg_c = Arc::clone(&cfg);
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let weak_inner = weak.clone();
+                let worker_inner = Arc::clone(&worker_c);
+                let cfg_inner = Arc::clone(&cfg_c);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak_inner.upgrade() {
+                        let guard = cfg_inner.lock().unwrap();
+                        show_window(&ui, &guard, &worker_inner, None);
+                    }
+                });
+            }
+        }));
+    }
+
+    {
+        let weak = ui.as_weak();
+        let worker_c = Arc::clone(&worker);
+        let cfg_c = Arc::clone(&cfg);
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+            let target_id = event.id;
+            let weak_inner = weak.clone();
+            let worker_inner = Arc::clone(&worker_c);
+            let cfg_inner = Arc::clone(&cfg_c);
+            let id_open = id_open.clone();
+            let id_processes = id_processes.clone();
+            let id_performance = id_performance.clone();
+            let id_aot = id_aot.clone();
+            let id_restore_tm = id_restore_tm.clone();
+            let id_quit = id_quit.clone();
+
+            let _ = slint::invoke_from_event_loop(move || {
+                if target_id == id_quit {
+                    worker_inner.send(WorkerCommand::Shutdown);
+                    let _ = slint::quit_event_loop();
+                } else if target_id == id_aot {
+                    let mut guard = cfg_inner.lock().unwrap();
+                    guard.always_on_top = !guard.always_on_top;
+                    let enabled = guard.always_on_top;
+                    let _ = guard.save();
+                    AOT_MENU_ITEM.with(|slot| {
+                        if let Some(item) = slot.borrow().as_ref() {
+                            item.set_checked(enabled);
+                        }
+                    });
+                    if let Some(ui) = weak_inner.upgrade() {
+                        ui.set_pin_on_top(enabled);
+                        win32_style::set_always_on_top(ui.window(), enabled);
+                    }
+                } else if target_id == id_restore_tm {
+                    let mut guard = cfg_inner.lock().unwrap();
+                    if integration::is_elevated() {
+                        let res = integration::disable_ifeo_override(&mut guard);
+                        if let Some(ui) = weak_inner.upgrade() {
+                            sync_integration_state(&ui, &guard);
+                            match res {
+                                Ok(()) => {
+                                    ui.set_settings_status_error(false);
+                                    ui.set_settings_status(
+                                        "Restored default Windows Task Manager.".into(),
+                                    );
+                                }
+                                Err(msg) => {
+                                    ui.set_settings_status_error(true);
+                                    ui.set_settings_status(msg.into());
+                                }
+                            }
+                        }
+                    } else {
+                        let _ = integration::relaunch_elevated(&["--restore-taskmgr"]);
+                    }
+                } else if let Some(ui) = weak_inner.upgrade() {
+                    let guard = cfg_inner.lock().unwrap();
+                    if target_id == id_open {
+                        show_window(&ui, &guard, &worker_inner, None);
+                    } else if target_id == id_processes {
+                        show_window(&ui, &guard, &worker_inner, Some(ActiveTab::Processes));
+                    } else if target_id == id_performance {
+                        show_window(
+                            &ui,
+                            &guard,
+                            &worker_inner,
+                            Some(ActiveTab::Performance),
+                        );
+                    }
+                }
+            });
+        })));
+    }
+
+    {
+        let weak = ui.as_weak();
+        let worker_c = Arc::clone(&worker);
+        let cfg_c = Arc::clone(&cfg);
+        primary.start_listener(move |cmd| {
+            let weak_inner = weak.clone();
+            let worker_inner = Arc::clone(&worker_c);
+            let cfg_inner = Arc::clone(&cfg_c);
+            let _ = slint::invoke_from_event_loop(move || match cmd {
+                IpcCommand::Show(tab) => {
+                    if let Some(ui) = weak_inner.upgrade() {
+                        let guard = cfg_inner.lock().unwrap();
+                        show_window(&ui, &guard, &worker_inner, tab);
+                    }
+                }
+                IpcCommand::Quit => {
+                    worker_inner.send(WorkerCommand::Shutdown);
+                    let _ = slint::quit_event_loop();
+                }
+                IpcCommand::ShutdownListener => {}
+            });
+        });
+    }
+
+    // Filter/sort/group state for Processes
+    let filter_state = Arc::new(Mutex::new((
+        String::new(),
+        ProcessSortColumn::Cpu,
+        true,
+        initial_cfg.group_processes_by_app,
+    )));
+
+    // Cached lists for Startup Apps and Services
+    let startup_cache: Arc<Mutex<Vec<StartupEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    let service_cache: Arc<Mutex<Vec<ServiceEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    let service_filter: Arc<Mutex<(String, ServiceFilter)>> =
+        Arc::new(Mutex::new((String::new(), ServiceFilter::All)));
+
+    let reload_startup = {
+        let weak = ui.as_weak();
+        let cache = Arc::clone(&startup_cache);
+        move || {
+            let weak_in = weak.clone();
+            let cache_in = Arc::clone(&cache);
+            std::thread::spawn(move || {
+                let entries = startup::list_startup_entries();
+                *cache_in.lock().unwrap() = entries.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak_in.upgrade() {
+                        let mapped: Vec<StartupRowData> = entries
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| StartupRowData {
+                                index: i as i32,
+                                name: e.name.clone().into(),
+                                publisher: e.publisher.clone().into(),
+                                command: e.command.clone().into(),
+                                exe_path: e.exe_path.clone().into(),
+                                source_label: e.source_label.clone().into(),
+                                enabled: e.enabled,
+                                requires_admin: e.requires_admin,
+                            })
+                            .collect();
+                        ui.set_startup_total_count(mapped.len() as i32);
+                        sync_model_rc(&ui.get_startup_rows(), mapped);
+                    }
+                });
+            });
+        }
+    };
+
+    let apply_services_filter = {
+        let weak = ui.as_weak();
+        let cache = Arc::clone(&service_cache);
+        let filter = Arc::clone(&service_filter);
+        move || {
+            let rows = cache.lock().unwrap().clone();
+            let (q, sf) = filter.lock().unwrap().clone();
+            let filtered = services::filter_services(&rows, &q, sf);
+            if let Some(ui) = weak.upgrade() {
+                let mapped: Vec<ServiceRowData> = filtered
+                    .into_iter()
+                    .map(|s| ServiceRowData {
+                        name: s.name.into(),
+                        display_name: s.display_name.into(),
+                        status: s.status.into(),
+                        startup_type: s.startup_type.into(),
+                        pid_text: if s.pid > 0 {
+                            s.pid.to_string().into()
+                        } else {
+                            "—".into()
+                        },
+                        is_running: s.is_running,
+                    })
+                    .collect();
+                ui.set_service_total_count(rows.len() as i32);
+                sync_model_rc(&ui.get_service_rows(), mapped);
+            }
+        }
+    };
+
+    let reload_services = {
+        let weak = ui.as_weak();
+        let cache = Arc::clone(&service_cache);
+        let filter = Arc::clone(&service_filter);
+        move || {
+            let weak_in = weak.clone();
+            let cache_in = Arc::clone(&cache);
+            let filter_in = Arc::clone(&filter);
+            std::thread::spawn(move || {
+                let res = services::list_services();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak_in.upgrade() {
+                        match res {
+                            Ok(rows) => {
+                                let total = rows.len();
+                                let (q, sf) = filter_in.lock().unwrap().clone();
+                                let filtered = services::filter_services(&rows, &q, sf);
+                                *cache_in.lock().unwrap() = rows;
+                                let mapped: Vec<ServiceRowData> = filtered
+                                    .into_iter()
+                                    .map(|s| ServiceRowData {
+                                        name: s.name.into(),
+                                        display_name: s.display_name.into(),
+                                        status: s.status.into(),
+                                        startup_type: s.startup_type.into(),
+                                        pid_text: if s.pid > 0 {
+                                            s.pid.to_string().into()
+                                        } else {
+                                            "—".into()
+                                        },
+                                        is_running: s.is_running,
+                                    })
+                                    .collect();
+                                ui.set_service_total_count(total as i32);
+                                sync_model_rc(&ui.get_service_rows(), mapped);
+                            }
+                            Err(msg) => {
+                                ui.set_service_status_error(true);
+                                ui.set_service_status(msg.into());
+                            }
+                        }
+                    }
+                });
+            });
+        }
+    };
+
+    if !start_minimized {
+        if initial_tab == ActiveTab::Startup {
+            reload_startup();
+        } else if initial_tab == ActiveTab::Services {
+            reload_services();
+        }
+    }
+
+    // Navigation callbacks
+    {
+        let worker_c = Arc::clone(&worker);
+        let rs = reload_startup.clone();
+        let rsv = reload_services.clone();
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        ui.on_tab_changed(move |idx| {
+            let tab = ActiveTab::from_index(idx);
+            worker_c.send(WorkerCommand::SetActiveTab(tab));
+            match tab {
+                ActiveTab::Processes | ActiveTab::Performance => {
+                    worker_c.send(WorkerCommand::RefreshOnce);
+                }
+                ActiveTab::Startup => rs(),
+                ActiveTab::Services => rsv(),
+                ActiveTab::Settings => {
+                    if let Some(ui) = weak.upgrade() {
+                        sync_integration_state(&ui, &cfg_c.lock().unwrap());
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let cfg_c = Arc::clone(&cfg);
+        ui.on_nav_collapsed_changed(move |collapsed| {
+            let mut guard = cfg_c.lock().unwrap();
+            guard.nav_collapsed = collapsed;
+            let _ = guard.save();
+        });
+    }
+
+    // Processes callbacks
+    {
+        let worker_c = Arc::clone(&worker);
+        let fs_c = Arc::clone(&filter_state);
+        ui.on_process_search_changed(move |q| {
+            let mut st = fs_c.lock().unwrap();
+            st.0 = q.to_string();
+            worker_c.send(WorkerCommand::SetProcessFilter {
+                query: st.0.clone(),
+                sort_col: st.1,
+                sort_desc: st.2,
+                group_apps: st.3,
+            });
+        });
+    }
+    {
+        let worker_c = Arc::clone(&worker);
+        let fs_c = Arc::clone(&filter_state);
+        ui.on_process_sort_changed(move |col, desc| {
+            let mut st = fs_c.lock().unwrap();
+            st.1 = ProcessSortColumn::from_index(col);
+            st.2 = desc;
+            worker_c.send(WorkerCommand::SetProcessFilter {
+                query: st.0.clone(),
+                sort_col: st.1,
+                sort_desc: st.2,
+                group_apps: st.3,
+            });
+        });
+    }
+    {
+        let worker_c = Arc::clone(&worker);
+        let fs_c = Arc::clone(&filter_state);
+        let cfg_c = Arc::clone(&cfg);
+        ui.on_process_group_changed(move |grouped| {
+            {
+                let mut guard = cfg_c.lock().unwrap();
+                guard.group_processes_by_app = grouped;
+                let _ = guard.save();
+            }
+            let mut st = fs_c.lock().unwrap();
+            st.3 = grouped;
+            worker_c.send(WorkerCommand::SetProcessFilter {
+                query: st.0.clone(),
+                sort_col: st.1,
+                sort_desc: st.2,
+                group_apps: st.3,
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let worker_c = Arc::clone(&worker);
+        ui.on_process_end_task(move |pid| {
+            let res = processes::terminate_process(pid as u32);
+            if let Some(ui) = weak.upgrade() {
+                match res {
+                    Ok(()) => {
+                        ui.set_process_status_error(false);
+                        ui.set_process_status(format!("Ended process (PID {pid}).").into());
+                        worker_c.send(WorkerCommand::RefreshOnce);
+                    }
+                    Err(msg) => {
+                        ui.set_process_status_error(true);
+                        ui.set_process_status(msg.into());
+                    }
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let worker_c = Arc::clone(&worker);
+        ui.on_process_end_tree(move |pid| {
+            let res = processes::terminate_process_tree(pid as u32);
+            if let Some(ui) = weak.upgrade() {
+                match res {
+                    Ok(count) => {
+                        ui.set_process_status_error(false);
+                        ui.set_process_status(
+                            format!("Ended process tree ({count} process(es)).").into(),
+                        );
+                        worker_c.send(WorkerCommand::RefreshOnce);
+                    }
+                    Err(msg) => {
+                        ui.set_process_status_error(true);
+                        ui.set_process_status(msg.into());
+                    }
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let worker_c = Arc::clone(&worker);
+        ui.on_process_restart(move |pid, path| {
+            let path_s = path.to_string();
+            let weak_in = weak.clone();
+            let worker_in = Arc::clone(&worker_c);
+            std::thread::spawn(move || {
+                let res = processes::restart_process(pid as u32, &path_s);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak_in.upgrade() {
+                        match res {
+                            Ok(()) => {
+                                ui.set_process_status_error(false);
+                                ui.set_process_status(format!("Restarted PID {pid}.").into());
+                                worker_in.send(WorkerCommand::RefreshOnce);
+                            }
+                            Err(msg) => {
+                                ui.set_process_status_error(true);
+                                ui.set_process_status(msg.into());
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_process_set_priority(move |pid, idx| {
+            let prio = ProcessPriority::from_index(idx);
+            let res = processes::set_process_priority(pid as u32, prio);
+            if let Some(ui) = weak.upgrade() {
+                match res {
+                    Ok(()) => {
+                        ui.set_process_status_error(false);
+                        ui.set_process_status(
+                            format!("Set priority of PID {pid} to {}.", prio.label()).into(),
+                        );
+                    }
+                    Err(msg) => {
+                        ui.set_process_status_error(true);
+                        ui.set_process_status(msg.into());
+                    }
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_process_copy_text(move |txt, label| {
+            let res = copy_to_clipboard(txt.as_str());
+            if let Some(ui) = weak.upgrade() {
+                match res {
+                    Ok(()) => {
+                        ui.set_process_status_error(false);
+                        ui.set_process_status(format!("{label}: {txt}").into());
+                    }
+                    Err(msg) => {
+                        ui.set_process_status_error(true);
+                        ui.set_process_status(msg.into());
+                    }
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_process_open_location(move |path| {
+            if let Err(msg) = processes::open_file_location(path.as_str()) {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_process_status_error(true);
+                    ui.set_process_status(msg.into());
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let worker_c = Arc::clone(&worker);
+        ui.on_process_run_task(move |cmd, elevated| {
+            let res = processes::run_new_task(cmd.as_str(), elevated);
+            if let Some(ui) = weak.upgrade() {
+                match res {
+                    Ok(()) => {
+                        ui.set_process_status_error(false);
+                        ui.set_process_status(format!("Launched '{cmd}'.").into());
+                        worker_c.send(WorkerCommand::RefreshOnce);
+                    }
+                    Err(msg) => {
+                        ui.set_process_status_error(true);
+                        ui.set_process_status(msg.into());
+                    }
+                }
+            }
+        });
+    }
+
+    // Startup Apps callbacks
+    {
+        let rs = reload_startup.clone();
+        ui.on_startup_refresh(move || rs());
+    }
+    {
+        let weak = ui.as_weak();
+        let cache = Arc::clone(&startup_cache);
+        let rs = reload_startup.clone();
+        ui.on_startup_toggle(move |idx, enabled| {
+            let target = cache.lock().unwrap().get(idx as usize).cloned();
+            let Some(entry) = target else {
+                return;
+            };
+            let res = startup::set_startup_enabled(entry.scope, &entry.name, enabled);
+            if let Some(ui) = weak.upgrade() {
+                match res {
+                    Ok(()) => {
+                        ui.set_startup_status_error(false);
+                        ui.set_startup_status(
+                            format!(
+                                "{} '{}'.",
+                                if enabled { "Enabled" } else { "Disabled" },
+                                entry.name
+                            )
+                            .into(),
+                        );
+                    }
+                    Err(msg) => {
+                        ui.set_startup_status_error(true);
+                        ui.set_startup_status(msg.into());
+                    }
+                }
+                rs();
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_startup_open_location(move |path| {
+            if let Err(msg) = processes::open_file_location(path.as_str()) {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_startup_status_error(true);
+                    ui.set_startup_status(msg.into());
+                }
+            }
+        });
+    }
+
+    // Services callbacks
+    {
+        let filter = Arc::clone(&service_filter);
+        let af = apply_services_filter.clone();
+        ui.on_services_search_changed(move |q| {
+            filter.lock().unwrap().0 = q.to_string();
+            af();
+        });
+    }
+    {
+        let filter = Arc::clone(&service_filter);
+        let af = apply_services_filter.clone();
+        ui.on_services_state_filter_changed(move |idx| {
+            filter.lock().unwrap().1 = ServiceFilter::from_index(idx);
+            af();
+        });
+    }
+    {
+        let rsv = reload_services.clone();
+        ui.on_services_refresh(move || rsv());
+    }
+    {
+        let weak = ui.as_weak();
+        let cache = Arc::clone(&service_cache);
+        let filter = Arc::clone(&service_filter);
+        ui.on_service_action(move |name, action_idx| {
+            let action = match action_idx {
+                0 => ServiceAction::Start,
+                1 => ServiceAction::Stop,
+                _ => ServiceAction::Restart,
+            };
+            let name_s = name.to_string();
+            let weak_in = weak.clone();
+            let cache_in = Arc::clone(&cache);
+            let filter_in = Arc::clone(&filter);
+            std::thread::spawn(move || {
+                let res = services::perform_service_action(&name_s, action);
+                let refreshed = services::list_services();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak_in.upgrade() {
+                        match res {
+                            Ok(()) => {
+                                let verb = match action {
+                                    ServiceAction::Start => "Started",
+                                    ServiceAction::Stop => "Stopped",
+                                    ServiceAction::Restart => "Restarted",
+                                };
+                                ui.set_service_status_error(false);
+                                ui.set_service_status(format!("{verb} '{name_s}'.").into());
+                            }
+                            Err(msg) => {
+                                ui.set_service_status_error(true);
+                                ui.set_service_status(msg.into());
+                            }
+                        }
+                        if let Ok(rows) = refreshed {
+                            let total = rows.len();
+                            let (q, sf) = filter_in.lock().unwrap().clone();
+                            let filtered = services::filter_services(&rows, &q, sf);
+                            *cache_in.lock().unwrap() = rows;
+                            let mapped: Vec<ServiceRowData> = filtered
+                                .into_iter()
+                                .map(|s| ServiceRowData {
+                                    name: s.name.into(),
+                                    display_name: s.display_name.into(),
+                                    status: s.status.into(),
+                                    startup_type: s.startup_type.into(),
+                                    pid_text: if s.pid > 0 {
+                                        s.pid.to_string().into()
+                                    } else {
+                                        "—".into()
+                                    },
+                                    is_running: s.is_running,
+                                })
+                                .collect();
+                            ui.set_service_total_count(total as i32);
+                            sync_model_rc(&ui.get_service_rows(), mapped);
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    // Settings & Theme callbacks
+    {
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        ui.on_toggle_mica(move |enabled| {
+            let mut guard = cfg_c.lock().unwrap();
+            guard.use_mica = enabled;
+            let _ = guard.save();
+            if let Some(ui) = weak.upgrade() {
+                sync_theme_and_dwm(&ui, &guard);
+            }
+        });
+    }
+    {
+        let cfg_c = Arc::clone(&cfg);
+        ui.on_toggle_close_to_tray(move |enabled| {
+            let mut guard = cfg_c.lock().unwrap();
+            guard.close_to_tray = enabled;
+            let _ = guard.save();
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        ui.on_toggle_always_on_top(move |enabled| {
+            let mut guard = cfg_c.lock().unwrap();
+            guard.always_on_top = enabled;
+            let _ = guard.save();
+            AOT_MENU_ITEM.with(|slot| {
+                if let Some(item) = slot.borrow().as_ref() {
+                    item.set_checked(enabled);
+                }
+            });
+            if let Some(ui) = weak.upgrade() {
+                win32_style::set_always_on_top(ui.window(), enabled);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        ui.on_cycle_theme(move || {
+            let mut guard = cfg_c.lock().unwrap();
+            guard.theme = next_theme_mode(guard.theme);
+            let _ = guard.save();
+            if let Some(ui) = weak.upgrade() {
+                sync_theme_and_dwm(&ui, &guard);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        ui.on_preset_selected(move |idx| {
+            let mut guard = cfg_c.lock().unwrap();
+            guard.theme_preset = ThemePreset::from_index(idx);
+            let _ = guard.save();
+            if let Some(ui) = weak.upgrade() {
+                sync_theme_and_dwm(&ui, &guard);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        ui.on_custom_color_changed(move |h, s, l| {
+            let mut guard = cfg_c.lock().unwrap();
+            guard.theme_preset = ThemePreset::Custom;
+            guard.custom_hue = h;
+            guard.custom_sat = s;
+            guard.custom_light = l;
+            let _ = guard.save();
+            if let Some(ui) = weak.upgrade() {
+                sync_theme_and_dwm(&ui, &guard);
+            }
+        });
+    }
+    {
+        let cfg_c = Arc::clone(&cfg);
+        let worker_c = Arc::clone(&worker);
+        ui.on_refresh_changed(move |ms| {
+            let clamped = (ms.max(500) as u64).min(5000);
+            let mut guard = cfg_c.lock().unwrap();
+            guard.refresh_interval_ms = clamped;
+            let _ = guard.save();
+            worker_c.send(WorkerCommand::SetInterval(Duration::from_millis(clamped)));
+        });
+    }
+
+    // Milestone 4 Integration callbacks
+    {
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        ui.on_toggle_run_as_admin(move |enabled| {
+            let mut guard = cfg_c.lock().unwrap();
+            guard.run_as_admin = enabled;
+            let _ = guard.save();
+            if let Some(ui) = weak.upgrade() {
+                if enabled && !integration::is_elevated() {
+                    ui.set_settings_status_error(false);
+                    ui.set_settings_status(
+                        "Enabled. Next launch will request Administrator rights.".into(),
+                    );
+                } else {
+                    ui.set_settings_status_error(false);
+                    ui.set_settings_status(
+                        if enabled {
+                            "Always run as Administrator enabled."
+                        } else {
+                            "Always run as Administrator disabled."
+                        }
+                        .into(),
+                    );
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        ui.on_toggle_startup_task(move |enabled| {
+            let priv_level = cfg_c.lock().unwrap().startup_privilege;
+            let res = integration::set_startup_task(enabled, priv_level, None);
+            if let Some(ui) = weak.upgrade() {
+                match res {
+                    Ok(()) => {
+                        ui.set_settings_status_error(false);
+                        ui.set_settings_status(
+                            if enabled {
+                                "Scheduled logon startup task created."
+                            } else {
+                                "Scheduled logon startup task removed."
+                            }
+                            .into(),
+                        );
+                    }
+                    Err(msg) => {
+                        ui.set_settings_status_error(true);
+                        ui.set_settings_status(msg.into());
+                    }
+                }
+                sync_integration_state(&ui, &cfg_c.lock().unwrap());
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        ui.on_set_startup_privilege(move |elevated| {
+            let level = if elevated {
+                StartupPrivilege::Elevated
+            } else {
+                StartupPrivilege::Standard
+            };
+            {
+                let mut guard = cfg_c.lock().unwrap();
+                guard.startup_privilege = level;
+                let _ = guard.save();
+            }
+            if integration::is_startup_task_enabled() {
+                let res = integration::set_startup_task(true, level, None);
+                if let Some(ui) = weak.upgrade() {
+                    match res {
+                        Ok(()) => {
+                            ui.set_settings_status_error(false);
+                            ui.set_settings_status(
+                                format!(
+                                    "Updated logon task privilege to {}.",
+                                    if elevated { "Elevated" } else { "Standard" }
+                                )
+                                .into(),
+                            );
+                        }
+                        Err(msg) => {
+                            ui.set_settings_status_error(true);
+                            ui.set_settings_status(msg.into());
+                        }
+                    }
+                    sync_integration_state(&ui, &cfg_c.lock().unwrap());
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        ui.on_install_program_files(move || {
+            let res = integration::install_to_program_files();
+            if let Some(ui) = weak.upgrade() {
+                match res {
+                    Ok(path) => {
+                        ui.set_settings_status_error(false);
+                        ui.set_settings_status(
+                            format!("Installed to {} and added Start Menu shortcut.", path.display())
+                                .into(),
+                        );
+                    }
+                    Err(msg) => {
+                        ui.set_settings_status_error(true);
+                        ui.set_settings_status(msg.into());
+                    }
+                }
+                sync_integration_state(&ui, &cfg_c.lock().unwrap());
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_create_desktop_shortcut(move || {
+            let res = integration::create_desktop_shortcut();
+            if let Some(ui) = weak.upgrade() {
+                match res {
+                    Ok(path) => {
+                        ui.set_settings_status_error(false);
+                        ui.set_settings_status(
+                            format!("Created Desktop shortcut at {}.", path.display()).into(),
+                        );
+                    }
+                    Err(msg) => {
+                        ui.set_settings_status_error(true);
+                        ui.set_settings_status(msg.into());
+                    }
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        ui.on_replace_taskmgr(move || {
+            let mut guard = cfg_c.lock().unwrap();
+            let res = integration::enable_ifeo_override(&mut guard);
+            if let Some(ui) = weak.upgrade() {
+                match res {
+                    Ok(path) => {
+                        ui.set_settings_status_error(false);
+                        ui.set_settings_status(
+                            format!(
+                                "Ctrl+Shift+Esc now launches {} (verified).",
+                                path.display()
+                            )
+                            .into(),
+                        );
+                    }
+                    Err(msg) => {
+                        ui.set_settings_status_error(true);
+                        ui.set_settings_status(msg.into());
+                    }
+                }
+                sync_integration_state(&ui, &guard);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        ui.on_restore_taskmgr(move || {
+            let mut guard = cfg_c.lock().unwrap();
+            let res = integration::disable_ifeo_override(&mut guard);
+            if let Some(ui) = weak.upgrade() {
+                match res {
+                    Ok(()) => {
+                        ui.set_settings_status_error(false);
+                        ui.set_settings_status("Windows Task Manager restored.".into());
+                    }
+                    Err(msg) => {
+                        ui.set_settings_status_error(true);
+                        ui.set_settings_status(msg.into());
+                    }
+                }
+                sync_integration_state(&ui, &guard);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_copy_revert_cmd(move || {
+            let res = copy_to_clipboard(integration::MANUAL_REVERT_COMMAND);
+            if let Some(ui) = weak.upgrade() {
+                match res {
+                    Ok(()) => {
+                        ui.set_settings_status_error(false);
+                        ui.set_settings_status("Copied manual revert command.".into());
+                    }
+                    Err(msg) => {
+                        ui.set_settings_status_error(true);
+                        ui.set_settings_status(msg.into());
+                    }
+                }
+            }
+        });
+    }
+
+    // Global F5 force-refresh across all tabs
+    {
+        let weak = ui.as_weak();
+        let worker_c = Arc::clone(&worker);
+        let rs = reload_startup.clone();
+        let rsv = reload_services.clone();
+        ui.on_force_refresh(move || {
+            if let Some(ui) = weak.upgrade() {
+                match ActiveTab::from_index(ui.get_active_tab()) {
+                    ActiveTab::Processes | ActiveTab::Performance => {
+                        worker_c.send(WorkerCommand::RefreshOnce);
+                    }
+                    ActiveTab::Startup => rs(),
+                    ActiveTab::Services => rsv(),
+                    ActiveTab::Settings => {}
+                }
+            }
+        });
+    }
+
+    // Live OS Light/Dark/Accent sync when Windows theme changes or window regains focus
+    {
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        ui.window().on_winit_window_event(move |_win, event| {
+            if matches!(event, WindowEvent::ThemeChanged(_) | WindowEvent::Focused(true)) {
+                if let Some(ui) = weak.upgrade() {
+                    let guard = cfg_c.lock().unwrap();
+                    let _ = sync_theme_and_dwm(&ui, &guard);
+                }
+            }
+            EventResult::Propagate
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        let worker_c = Arc::clone(&worker);
+        ui.window().on_close_requested(move || {
+            if cfg_c.lock().unwrap().close_to_tray {
+                if let Some(ui) = weak.upgrade() {
+                    hide_window(&ui, &worker_c);
+                }
+                CloseRequestResponse::KeepWindowShown
+            } else {
+                worker_c.send(WorkerCommand::Shutdown);
+                let _ = slint::quit_event_loop();
+                CloseRequestResponse::HideWindow
+            }
+        });
+    }
+
+    if !start_minimized {
+        ui.show()?;
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                let guard = cfg_c.lock().unwrap();
+                sync_theme_and_dwm(&ui, &guard);
+            }
+        });
+    } else {
+        win32_style::trim_working_set();
+    }
+
+    diag("event_loop_enter");
+    slint::run_event_loop_until_quit()?;
+
+    let _ = cfg.lock().unwrap().save();
+    primary.shutdown();
+    worker.send(WorkerCommand::Shutdown);
+    AOT_MENU_ITEM.with(|slot| *slot.borrow_mut() = None);
+    TRAY_ICON.with(|slot| *slot.borrow_mut() = None);
+    Ok(())
+}

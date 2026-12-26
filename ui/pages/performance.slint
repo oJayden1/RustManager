@@ -1,0 +1,549 @@
+import { Theme } from "../theme.slint";
+import { FluentCard } from "../components/card.slint";
+import { Sparkline } from "../components/sparkline.slint";
+
+export struct PerfData {
+    // CPU
+    cpu-brand: string,
+    cpu-util-text: string,
+    cpu-clock-text: string,
+    cpu-base-text: string,
+    cpu-temp-text: string,
+    cpu-power-text: string,
+    cpu-temp-source: string,
+    cpu-sensor-status: string,
+    cpu-cores-text: string,
+    cpu-processes-text: string,
+    cpu-threads-text: string,
+    cpu-handles-text: string,
+    uptime-text: string,
+    cpu-line: string,
+    cpu-fill: string,
+
+    // Memory
+    mem-util-text: string,
+    mem-util-ratio: float,
+    mem-used-text: string,
+    mem-total-text: string,
+    mem-avail-text: string,
+    mem-commit-text: string,
+    mem-speed-text: string,
+    mem-line: string,
+    mem-fill: string,
+
+    // GPU 0 (Integrated / Primary)
+    gpu0-name: string,
+    gpu0-vendor: string,
+    gpu0-util-text: string,
+    gpu0-vram-text: string,
+    gpu0-temp-text: string,
+    gpu0-hotspot-text: string,
+    gpu0-core-clock-text: string,
+    gpu0-mem-clock-text: string,
+    gpu0-power-text: string,
+    gpu0-fan-text: string,
+    gpu0-line: string,
+    gpu0-fill: string,
+
+    // GPU 1 (Discrete when present)
+    gpu1-present: bool,
+    gpu1-name: string,
+    gpu1-vendor: string,
+    gpu1-util-text: string,
+    gpu1-vram-text: string,
+    gpu1-temp-text: string,
+    gpu1-hotspot-text: string,
+    gpu1-core-clock-text: string,
+    gpu1-mem-clock-text: string,
+    gpu1-power-text: string,
+    gpu1-fan-text: string,
+    gpu1-line: string,
+    gpu1-fill: string,
+
+    // Disk
+    disk-active-text: string,
+    disk-read-text: string,
+    disk-write-text: string,
+    drive-temps-text: string,
+    disk-line: string,
+    disk-fill: string,
+
+    // Network
+    net-adapter-name: string,
+    net-ip-text: string,
+    net-recv-text: string,
+    net-send-text: string,
+    net-line: string,
+    net-fill: string,
+
+    // Sensor backend status
+    sensor-status-text: string,
+}
+
+component PerfSubItem inherits Rectangle {
+    in property <string> title;
+    in property <string> metric;
+    in property <string> sub;
+    in property <bool> active;
+    callback clicked();
+
+    height: 60px;
+    border-radius: 6px;
+    background: root.active
+        ? Theme.nav-selected
+        : touch.has-hover
+            ? Theme.nav-hover
+            : transparent;
+    border-width: root.active ? 1px : 0px;
+    border-color: Theme.card-border;
+
+    if root.active : Rectangle {
+        x: 0px;
+        y: 15px;
+        width: 3px;
+        height: 30px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+    }
+
+    VerticalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        alignment: center;
+        spacing: 1px;
+
+        HorizontalLayout {
+            alignment: space-between;
+            Text {
+                text: root.title;
+                font-family: Theme.font-ui;
+                font-size: 13px;
+                font-weight: root.active ? 600 : 500;
+                color: Theme.text-primary;
+            }
+            Text {
+                text: root.metric;
+                font-family: Theme.font-ui;
+                font-size: 12.5px;
+                font-weight: 600;
+                color: root.active ? Theme.accent : Theme.text-secondary;
+            }
+        }
+
+        Text {
+            text: root.sub;
+            font-family: Theme.font-ui;
+            font-size: 11px;
+            color: Theme.text-muted;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component StatTile inherits FluentCard {
+    in property <string> label;
+    in property <string> value;
+    in property <string> detail: "";
+
+    height: 68px;
+    horizontal-stretch: 1;
+
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: center;
+        spacing: 2px;
+
+        Text {
+            text: root.label;
+            font-family: Theme.font-ui;
+            font-size: 11px;
+            color: Theme.text-muted;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.value;
+            font-family: Theme.font-ui;
+            font-size: 15.5px;
+            font-weight: 600;
+            color: Theme.text-primary;
+            overflow: elide;
+        }
+
+        if root.detail != "" : Text {
+            text: root.detail;
+            font-family: Theme.font-ui;
+            font-size: 10.5px;
+            color: Theme.text-secondary;
+            overflow: elide;
+        }
+    }
+}
+
+export component PerformancePage inherits Rectangle {
+    in property <PerfData> data;
+    in-out property <int> selected-device: 0; // 0=CPU,1=Mem,2=GPU0,3=GPU1,4=Disk,5=Net
+
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: 12px;
+
+        VerticalLayout {
+            width: 174px;
+            spacing: 4px;
+
+            PerfSubItem {
+                title: "CPU";
+                metric: root.data.cpu-util-text;
+                sub: root.data.cpu-clock-text + (root.data.cpu-temp-text != "—" ? "  •  " + root.data.cpu-temp-text : "");
+                active: root.selected-device == 0;
+                clicked => { root.selected-device = 0; }
+            }
+
+            PerfSubItem {
+                title: "Memory";
+                metric: root.data.mem-util-text;
+                sub: root.data.mem-used-text + " / " + root.data.mem-total-text;
+                active: root.selected-device == 1;
+                clicked => { root.selected-device = 1; }
+            }
+
+            PerfSubItem {
+                title: root.data.gpu1-present ? "GPU 0" : "GPU";
+                metric: root.data.gpu0-util-text;
+                sub: root.data.gpu0-temp-text != "—"
+                    ? root.data.gpu0-temp-text + "  •  " + root.data.gpu0-power-text
+                    : root.data.gpu0-name;
+                active: root.selected-device == 2;
+                clicked => { root.selected-device = 2; }
+            }
+
+            if root.data.gpu1-present : PerfSubItem {
+                title: "GPU 1";
+                metric: root.data.gpu1-util-text;
+                sub: root.data.gpu1-temp-text != "—"
+                    ? root.data.gpu1-temp-text + "  •  " + root.data.gpu1-power-text
+                    : root.data.gpu1-name;
+                active: root.selected-device == 3;
+                clicked => { root.selected-device = 3; }
+            }
+
+            PerfSubItem {
+                title: "Disk";
+                metric: root.data.disk-active-text;
+                sub: root.data.drive-temps-text != "—"
+                    ? root.data.drive-temps-text
+                    : "R " + root.data.disk-read-text;
+                active: root.selected-device == 4;
+                clicked => { root.selected-device = 4; }
+            }
+
+            PerfSubItem {
+                title: "Network";
+                metric: root.data.net-recv-text;
+                sub: root.data.net-ip-text != "—" ? root.data.net-ip-text : "Up " + root.data.net-send-text;
+                active: root.selected-device == 5;
+                clicked => { root.selected-device = 5; }
+            }
+
+            Rectangle { vertical-stretch: 1; }
+
+            Text {
+                text: root.data.sensor-status-text;
+                font-family: Theme.font-ui;
+                font-size: 10.5px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 10px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+
+                    Text {
+                        text: root.selected-device == 0 ? "CPU"
+                            : root.selected-device == 1 ? "Memory"
+                            : root.selected-device == 2 ? (root.data.gpu1-present ? "GPU 0" : "GPU")
+                            : root.selected-device == 3 ? "GPU 1"
+                            : root.selected-device == 4 ? "Disk"
+                            : "Network";
+                        font-family: Theme.font-ui;
+                        font-size: 19px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+
+                    Text {
+                        text: root.selected-device == 0 ? root.data.cpu-brand
+                            : root.selected-device == 1 ? root.data.mem-total-text + " physical RAM" + (root.data.mem-speed-text != "—" ? "  •  " + root.data.mem-speed-text : "")
+                            : root.selected-device == 2 ? root.data.gpu0-name
+                            : root.selected-device == 3 ? root.data.gpu1-name
+                            : root.selected-device == 4 ? "Total Storage Activity & NVMe SMART"
+                            : root.data.net-adapter-name;
+                        font-family: Theme.font-ui;
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                        overflow: elide;
+                    }
+                }
+
+                Text {
+                    text: root.selected-device == 0 ? root.data.cpu-util-text
+                        : root.selected-device == 1 ? root.data.mem-util-text
+                        : root.selected-device == 2 ? root.data.gpu0-util-text
+                        : root.selected-device == 3 ? root.data.gpu1-util-text
+                        : root.selected-device == 4 ? root.data.disk-active-text
+                        : root.data.net-recv-text;
+                    font-family: Theme.font-ui;
+                    font-size: 26px;
+                    font-weight: 600;
+                    color: Theme.accent;
+                    vertical-alignment: center;
+                }
+            }
+
+            Sparkline {
+                vertical-stretch: 1;
+                min-height: 155px;
+                line-path: root.selected-device == 0 ? root.data.cpu-line
+                    : root.selected-device == 1 ? root.data.mem-line
+                    : root.selected-device == 2 ? root.data.gpu0-line
+                    : root.selected-device == 3 ? root.data.gpu1-line
+                    : root.selected-device == 4 ? root.data.disk-line
+                    : root.data.net-line;
+                fill-path: root.selected-device == 0 ? root.data.cpu-fill
+                    : root.selected-device == 1 ? root.data.mem-fill
+                    : root.selected-device == 2 ? root.data.gpu0-fill
+                    : root.selected-device == 3 ? root.data.gpu1-fill
+                    : root.selected-device == 4 ? root.data.disk-fill
+                    : root.data.net-fill;
+            }
+
+            // CPU Metrics
+            if root.selected-device == 0 : VerticalLayout {
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    StatTile {
+                        label: "Clock Speed";
+                        value: root.data.cpu-clock-text;
+                        detail: "Base: " + root.data.cpu-base-text;
+                    }
+                    StatTile {
+                        label: "Package Temp";
+                        value: root.data.cpu-temp-text;
+                        detail: "Source: " + root.data.cpu-temp-source;
+                    }
+                    StatTile {
+                        label: "Package Power";
+                        value: root.data.cpu-power-text;
+                        detail: root.data.cpu-temp-source == "PawnIO" ? "PawnIO IntelMSR"
+                            : root.data.cpu-temp-source == "HWiNFO" ? "HWiNFO SM2"
+                            : "PawnIO / HWiNFO";
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    StatTile { label: "Processes"; value: root.data.cpu-processes-text; }
+                    StatTile { label: "Threads"; value: root.data.cpu-threads-text; }
+                    StatTile { label: "Handles"; value: root.data.cpu-handles-text; }
+                    StatTile { label: "Up time"; value: root.data.uptime-text; }
+                }
+
+                Text {
+                    text: root.data.cpu-sensor-status;
+                    font-family: Theme.font-ui;
+                    font-size: 10.5px;
+                    color: Theme.text-muted;
+                    overflow: elide;
+                }
+            }
+
+            // Memory Metrics + Composition Bar (2x2 tile grid for compact resize safety)
+            if root.selected-device == 1 : VerticalLayout {
+                spacing: 8px;
+
+                FluentCard {
+                    height: 54px;
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        alignment: center;
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: 8px;
+                            Text {
+                                text: "Memory composition";
+                                font-family: Theme.font-ui;
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                            }
+                            Text {
+                                text: root.data.mem-used-text + " in use  •  " + root.data.mem-avail-text + " available";
+                                font-family: Theme.font-ui;
+                                font-size: 11px;
+                                color: Theme.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+
+                        Rectangle {
+                            height: 10px;
+                            border-radius: 5px;
+                            background: Theme.is-dark ? #ffffff14 : #00000010;
+                            clip: true;
+
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                height: parent.height;
+                                width: parent.width * max(0.0, min(1.0, root.data.mem-util-ratio));
+                                border-radius: 5px;
+                                background: Theme.accent;
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    StatTile { label: "In use"; value: root.data.mem-used-text; }
+                    StatTile { label: "Available"; value: root.data.mem-avail-text; }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    StatTile { label: "Speed"; value: root.data.mem-speed-text; }
+                    StatTile { label: "Committed"; value: root.data.mem-commit-text; }
+                }
+            }
+
+            // GPU 0 Metrics
+            if root.selected-device == 2 : VerticalLayout {
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    StatTile {
+                        label: "Temperature";
+                        value: root.data.gpu0-temp-text;
+                        detail: "Hotspot: " + root.data.gpu0-hotspot-text;
+                    }
+                    StatTile {
+                        label: "Power Draw";
+                        value: root.data.gpu0-power-text;
+                        detail: "Fan: " + root.data.gpu0-fan-text;
+                    }
+                    StatTile {
+                        label: "Memory";
+                        value: root.data.gpu0-vram-text;
+                        detail: root.data.gpu0-vendor;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    StatTile { label: "Core Clock"; value: root.data.gpu0-core-clock-text; }
+                    StatTile { label: "Memory Clock"; value: root.data.gpu0-mem-clock-text; }
+                    StatTile { label: "Utilization"; value: root.data.gpu0-util-text; }
+                }
+            }
+
+            // GPU 1 Metrics
+            if root.selected-device == 3 : VerticalLayout {
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    StatTile {
+                        label: "Temperature";
+                        value: root.data.gpu1-temp-text;
+                        detail: "Hotspot: " + root.data.gpu1-hotspot-text;
+                    }
+                    StatTile {
+                        label: "Power Draw";
+                        value: root.data.gpu1-power-text;
+                        detail: "Fan: " + root.data.gpu1-fan-text;
+                    }
+                    StatTile {
+                        label: "VRAM";
+                        value: root.data.gpu1-vram-text;
+                        detail: root.data.gpu1-vendor;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    StatTile { label: "Core Clock"; value: root.data.gpu1-core-clock-text; }
+                    StatTile { label: "Memory Clock"; value: root.data.gpu1-mem-clock-text; }
+                    StatTile { label: "Utilization"; value: root.data.gpu1-util-text; }
+                }
+            }
+
+            // Disk Metrics
+            if root.selected-device == 4 : VerticalLayout {
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    StatTile { label: "Read Speed"; value: root.data.disk-read-text; }
+                    StatTile { label: "Write Speed"; value: root.data.disk-write-text; }
+                    StatTile { label: "Active Time"; value: root.data.disk-active-text; }
+                }
+
+                FluentCard {
+                    height: 60px;
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        alignment: center;
+                        spacing: 2px;
+                        Text {
+                            text: "Drive Temperatures (Direct Win32 DeviceIoControl)";
+                            font-family: Theme.font-ui;
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.data.drive-temps-text;
+                            font-family: Theme.font-ui;
+                            font-size: 14px;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+
+            // Network Metrics
+            if root.selected-device == 5 : HorizontalLayout {
+                spacing: 8px;
+                StatTile { label: "Receive"; value: root.data.net-recv-text; }
+                StatTile { label: "Send"; value: root.data.net-send-text; }
+                StatTile { label: "IPv4 Address"; value: root.data.net-ip-text; detail: root.data.net-adapter-name; }
+            }
+        }
+    }
+}

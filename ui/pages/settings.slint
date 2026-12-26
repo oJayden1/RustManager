@@ -1,0 +1,495 @@
+import { Theme } from "../theme.slint";
+import { FluentCard } from "../components/card.slint";
+import { RainbowColorPicker } from "../components/color_picker.slint";
+import { Switch, ScrollView } from "std-widgets.slint";
+
+component PresetChip inherits Rectangle {
+    in property <string> label;
+    in property <color> swatch;
+    in property <bool> active;
+    callback clicked();
+
+    height: 34px;
+    horizontal-stretch: 1;
+    border-radius: 6px;
+    background: root.active
+        ? Theme.accent-subtle
+        : touch.has-hover
+            ? Theme.card-hover
+            : Theme.input-bg;
+    border-width: root.active ? 1.5px : 1px;
+    border-color: root.active ? Theme.accent : Theme.card-border;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        alignment: start;
+
+        Rectangle {
+            width: 12px;
+            height: 12px;
+            border-radius: 6px;
+            background: root.swatch;
+            border-width: 1px;
+            border-color: Theme.is-dark ? #ffffff30 : #00000020;
+            y: (parent.height - self.height) / 2;
+        }
+
+        Text {
+            text: root.label;
+            font-family: Theme.font-ui;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 400;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SegmentedButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+
+    height: 28px;
+    border-radius: 5px;
+    background: root.active
+        ? Theme.accent
+        : touch.has-hover
+            ? Theme.card-hover
+            : Theme.input-bg;
+    border-width: 1px;
+    border-color: root.active ? Theme.accent : Theme.card-border;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label;
+            font-family: Theme.font-ui;
+            font-size: 11.5px;
+            font-weight: root.active ? 600 : 400;
+            color: root.active ? Theme.on-accent : Theme.text-primary;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SettingsPage inherits Rectangle {
+    in property <bool> mica-supported: true;
+    in-out property <bool> use-mica: true;
+    in-out property <bool> close-to-tray: true;
+    in-out property <bool> always-on-top: false;
+    in property <string> theme-label: "System";
+    in-out property <int> theme-preset-index: 0;
+    in-out property <int> refresh-ms: 1000;
+    in-out property <float> custom-hue: 210.0;
+    in-out property <float> custom-sat: 72.0;
+    in-out property <float> custom-light: 66.0;
+    in property <string> custom-hex: "#60A8E8";
+    in property <string> system-accent-hex: "#60CDFF";
+    in property <int> windows-build: 0;
+
+    // Milestone 4 System Integration state
+    in property <bool> is-elevated: false;
+    in-out property <bool> run-as-admin: false;
+    in-out property <bool> startup-task-enabled: false;
+    in-out property <bool> startup-task-elevated: true;
+    in property <string> protected-path-text: "C:\\Program Files\\RustManager\\RustManager.exe";
+    in property <bool> installed-in-pf: false;
+    in property <string> ifeo-status-label: "Windows Default";
+    in property <bool> ifeo-is-rustmanager: false;
+    in property <string> manual-revert-cmd: "";
+    in property <string> status-message: "";
+    in property <bool> status-is-error: false;
+
+    callback toggle-mica(bool);
+    callback toggle-close-to-tray(bool);
+    callback toggle-always-on-top(bool);
+    callback cycle-theme();
+    callback preset-selected(int);
+    callback custom-color-changed(float, float, float);
+    callback refresh-changed(int);
+
+    callback toggle-run-as-admin(bool);
+    callback toggle-startup-task(bool);
+    callback set-startup-privilege(bool);
+    callback install-program-files();
+    callback create-desktop-shortcut();
+    callback replace-taskmgr();
+    callback restore-taskmgr();
+    callback copy-revert-cmd();
+
+    background: transparent;
+
+    ScrollView {
+        VerticalLayout {
+            padding-right: 6px;
+            spacing: 10px;
+
+            if root.status-message != "" : Rectangle {
+                height: 30px;
+                border-radius: 6px;
+                background: root.status-is-error ? #c42b1c26 : Theme.accent-subtle;
+                border-width: 1px;
+                border-color: root.status-is-error ? #c42b1c55 : Theme.card-border;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    Text {
+                        text: root.status-message;
+                        font-family: Theme.font-ui;
+                        font-size: 11.5px;
+                        color: root.status-is-error ? Theme.status-bad : Theme.text-primary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // Theme Mode
+            FluentCard {
+                height: 60px;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text { text: "Theme Mode"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.text-primary; }
+                        Text { text: "Follow Windows dark/light mode or force a theme"; font-family: Theme.font-ui; font-size: 11.5px; color: Theme.text-secondary; }
+                    }
+
+                    SegmentedButton {
+                        label: root.theme-label;
+                        active: true;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.cycle-theme(); }
+                    }
+                }
+            }
+
+            // Theme Presets + Custom Rainbow Picker
+            FluentCard {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text { text: "Color Preset"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.text-primary; }
+                            Text { text: "Synced to Windows AccentPalette (AccentLight2 / AccentDark1) by default"; font-family: Theme.font-ui; font-size: 11.5px; color: Theme.text-secondary; }
+                        }
+                        Text { text: root.system-accent-hex; font-family: Theme.font-ui; font-size: 11.5px; color: Theme.text-muted; vertical-alignment: center; }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        PresetChip { label: "Windows System"; swatch: Theme.accent; active: root.theme-preset-index == 0; clicked => { root.preset-selected(0); } }
+                        PresetChip { label: "Task Manager"; swatch: #60cdff; active: root.theme-preset-index == 1; clicked => { root.preset-selected(1); } }
+                        PresetChip { label: "RustyFiles"; swatch: #baa8ff; active: root.theme-preset-index == 2; clicked => { root.preset-selected(2); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        PresetChip { label: "Midnight Blue"; swatch: #7aa2f7; active: root.theme-preset-index == 3; clicked => { root.preset-selected(3); } }
+                        PresetChip { label: "Emerald"; swatch: #58cc9c; active: root.theme-preset-index == 4; clicked => { root.preset-selected(4); } }
+                        PresetChip { label: "Amber"; swatch: #f2be66; active: root.theme-preset-index == 5; clicked => { root.preset-selected(5); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        PresetChip { label: "Rose"; swatch: #f092a8; active: root.theme-preset-index == 6; clicked => { root.preset-selected(6); } }
+                        PresetChip { label: "Obsidian AMOLED"; swatch: #121212; active: root.theme-preset-index == 7; clicked => { root.preset-selected(7); } }
+                        PresetChip { label: "Custom Rainbow"; swatch: Theme.accent; active: root.theme-preset-index == 8; clicked => { root.preset-selected(8); } }
+                    }
+
+                    if root.theme-preset-index == 8 : VerticalLayout {
+                        padding-top: 6px;
+                        spacing: 8px;
+                        Rectangle { height: 1px; background: Theme.divider; }
+                        RainbowColorPicker {
+                            hue <=> root.custom-hue;
+                            sat <=> root.custom-sat;
+                            light <=> root.custom-light;
+                            hex-label: root.custom-hex;
+                            color-changed(h, s, l) => { root.custom-color-changed(h, s, l); }
+                        }
+                    }
+                }
+            }
+
+            // Mica Backdrop + Always on Top + Update Speed + Tray
+            FluentCard {
+                height: 60px;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    alignment: space-between;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text { text: "Mica Backdrop"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.text-primary; }
+                        Text { text: root.mica-supported ? "Native Windows 11 translucency (Build " + root.windows-build + ")" : "Requires Windows 11 (Build 22000+)"; font-family: Theme.font-ui; font-size: 11.5px; color: Theme.text-secondary; }
+                    }
+                    Switch {
+                        checked: root.use-mica;
+                        enabled: root.mica-supported;
+                        toggled => { root.use-mica = self.checked; root.toggle-mica(self.checked); }
+                    }
+                }
+            }
+
+            FluentCard {
+                height: 60px;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    alignment: space-between;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text { text: "Always on Top"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.text-primary; }
+                        Text { text: "Keep window above other applications"; font-family: Theme.font-ui; font-size: 11.5px; color: Theme.text-secondary; }
+                    }
+                    Switch {
+                        checked: root.always-on-top;
+                        toggled => { root.always-on-top = self.checked; root.toggle-always-on-top(self.checked); }
+                    }
+                }
+            }
+
+            FluentCard {
+                height: 60px;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    alignment: space-between;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text { text: "Update Speed"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.text-primary; }
+                        Text { text: "Polling interval when window is visible"; font-family: Theme.font-ui; font-size: 11.5px; color: Theme.text-secondary; }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        height: 28px;
+                        y: (parent.height - 28px) / 2;
+                        SegmentedButton { label: "0.5s"; active: root.refresh-ms == 500; clicked => { root.refresh-ms = 500; root.refresh-changed(500); } }
+                        SegmentedButton { label: "1s"; active: root.refresh-ms == 1000; clicked => { root.refresh-ms = 1000; root.refresh-changed(1000); } }
+                        SegmentedButton { label: "2s"; active: root.refresh-ms == 2000; clicked => { root.refresh-ms = 2000; root.refresh-changed(2000); } }
+                        SegmentedButton { label: "5s"; active: root.refresh-ms == 5000; clicked => { root.refresh-ms = 5000; root.refresh-changed(5000); } }
+                    }
+                }
+            }
+
+            FluentCard {
+                height: 60px;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    alignment: space-between;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text { text: "Minimize to Tray on Close"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.text-primary; }
+                        Text { text: "Parks polling at 0% CPU for instant Ctrl+Shift+Esc wake"; font-family: Theme.font-ui; font-size: 11.5px; color: Theme.text-secondary; }
+                    }
+                    Switch {
+                        checked: root.close-to-tray;
+                        toggled => { root.close-to-tray = self.checked; root.toggle-close-to-tray(self.checked); }
+                    }
+                }
+            }
+
+            // ---- Milestone 4: Windows System Integration ----
+            Text {
+                text: "WINDOWS INTEGRATION";
+                font-family: Theme.font-ui;
+                font-size: 10.5px;
+                font-weight: 600;
+                color: Theme.text-muted;
+            }
+
+            // Always run as Administrator
+            FluentCard {
+                height: 60px;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    alignment: space-between;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text { text: "Always Run as Administrator"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.text-primary; }
+                        Text { text: root.is-elevated ? "Currently running elevated" : "Relaunches with UAC prompt on startup"; font-family: Theme.font-ui; font-size: 11.5px; color: Theme.text-secondary; }
+                    }
+                    Switch {
+                        checked: root.run-as-admin;
+                        toggled => { root.run-as-admin = self.checked; root.toggle-run-as-admin(self.checked); }
+                    }
+                }
+            }
+
+            // Task Scheduler Logon Task (default Elevated / HighestAvailable)
+            FluentCard {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text { text: "Launch at Logon (Task Scheduler)"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.text-primary; }
+                            Text { text: "Starts silently in tray with zero UAC popup when Elevated"; font-family: Theme.font-ui; font-size: 11.5px; color: Theme.text-secondary; }
+                        }
+                        Switch {
+                            checked: root.startup-task-enabled;
+                            toggled => { root.startup-task-enabled = self.checked; root.toggle-startup-task(self.checked); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text { text: "Startup task privilege"; font-family: Theme.font-ui; font-size: 12px; color: Theme.text-secondary; vertical-alignment: center; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            height: 28px;
+                            SegmentedButton {
+                                label: "Elevated (Default)";
+                                active: root.startup-task-elevated;
+                                clicked => { root.startup-task-elevated = true; root.set-startup-privilege(true); }
+                            }
+                            SegmentedButton {
+                                label: "Standard";
+                                active: !root.startup-task-elevated;
+                                clicked => { root.startup-task-elevated = false; root.set-startup-privilege(false); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Protected Install Path + IFEO Replace Ctrl+Shift+Esc
+            FluentCard {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text { text: "Replace Task Manager (Ctrl+Shift+Esc)"; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; color: Theme.text-primary; overflow: elide; }
+                            Text { text: "Installs to " + root.protected-path-text + " before setting IFEO Debugger"; font-family: Theme.font-ui; font-size: 11.5px; color: Theme.text-secondary; overflow: elide; }
+                        }
+
+                        // Live IFEO status badge
+                        Rectangle {
+                            height: 24px;
+                            border-radius: 12px;
+                            background: root.ifeo-is-rustmanager ? Theme.accent-subtle : Theme.input-bg;
+                            border-width: 1px;
+                            border-color: root.ifeo-is-rustmanager ? Theme.accent : Theme.card-border;
+                            y: (parent.height - self.height) / 2;
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                Text {
+                                    text: root.ifeo-status-label;
+                                    font-family: Theme.font-ui;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: root.ifeo-is-rustmanager ? Theme.accent : Theme.text-secondary;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SegmentedButton {
+                            horizontal-stretch: 1;
+                            label: root.installed-in-pf ? "Update Program Files" : "Install to Program Files";
+                            active: false;
+                            clicked => { root.install-program-files(); }
+                        }
+                        SegmentedButton {
+                            horizontal-stretch: 1;
+                            label: "Replace Ctrl+Shift+Esc";
+                            active: root.ifeo-is-rustmanager;
+                            clicked => { root.replace-taskmgr(); }
+                        }
+                        SegmentedButton {
+                            horizontal-stretch: 1;
+                            label: "Restore Windows Task Manager";
+                            active: false;
+                            clicked => { root.restore-taskmgr(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "Creates Start Menu entry automatically on install; add an optional Desktop icon here.";
+                            font-family: Theme.font-ui;
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        SegmentedButton {
+                            label: "Create Desktop Shortcut";
+                            active: false;
+                            clicked => { root.create-desktop-shortcut(); }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.divider; }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "Manual revert: " + root.manual-revert-cmd;
+                            font-family: Theme.font-ui;
+                            font-size: 10.5px;
+                            color: Theme.text-muted;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        SegmentedButton {
+                            label: "Copy";
+                            active: false;
+                            clicked => { root.copy-revert-cmd(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

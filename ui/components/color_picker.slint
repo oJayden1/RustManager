@@ -1,0 +1,220 @@
+import { Theme } from "../theme.slint";
+
+component GradientSlider inherits Rectangle {
+    in-out property <float> value: 0.0; // normalized 0.0 .. 1.0
+    in property <brush> track-brush;
+    callback changed(float);
+
+    height: 22px;
+    background: transparent;
+
+    // Track
+    Rectangle {
+        x: 7px;
+        y: (parent.height - 10px) / 2;
+        width: parent.width - 14px;
+        height: 10px;
+        border-radius: 5px;
+        background: root.track-brush;
+        border-width: 1px;
+        border-color: Theme.is-dark ? #ffffff28 : #00000022;
+    }
+
+    // Circular crisp thumb
+    Rectangle {
+        x: max(0.0, min(1.0, root.value)) * (parent.width - 14px) - 1px;
+        y: (parent.height - 16px) / 2;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: #ffffff;
+        border-width: 2px;
+        border-color: Theme.is-dark ? #111111 : #444444;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down || (self.pressed && ev.kind == PointerEventKind.move) {
+                let raw = (self.mouse-x - 7px) / max(1px, self.width - 14px);
+                let clamped = max(0.0, min(1.0, raw));
+                root.value = clamped;
+                root.changed(clamped);
+            }
+        }
+        moved => {
+            if self.pressed {
+                let raw = (self.mouse-x - 7px) / max(1px, self.width - 14px);
+                let clamped = max(0.0, min(1.0, raw));
+                root.value = clamped;
+                root.changed(clamped);
+            }
+        }
+    }
+}
+
+export component RainbowColorPicker inherits Rectangle {
+    in-out property <float> hue: 210.0;      // 0..360
+    in-out property <float> sat: 72.0;       // 0..100
+    in-out property <float> light: 66.0;     // 15..90
+    in property <string> hex-label: "#60A8E8";
+    callback color-changed(float, float, float);
+
+    background: transparent;
+
+    VerticalLayout {
+        spacing: 10px;
+
+        // Swatch + Hex readout header
+        HorizontalLayout {
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 6px;
+                    background: Theme.accent;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 0px;
+
+                    Text {
+                        text: "Custom Accent";
+                        font-family: Theme.font-ui;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+
+                    Text {
+                        text: "Hover, pill tint, and readable text adjust automatically";
+                        font-family: Theme.font-ui;
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 26px;
+                width: 78px;
+                border-radius: 5px;
+                background: Theme.input-bg;
+                border-width: 1px;
+                border-color: Theme.card-border;
+                y: (parent.height - self.height) / 2;
+
+                Text {
+                    text: root.hex-label;
+                    font-family: Theme.font-ui;
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Hue (smooth continuous 0-360° rainbow)
+        VerticalLayout {
+            spacing: 2px;
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Hue";
+                    font-family: Theme.font-ui;
+                    font-size: 11.5px;
+                    color: Theme.text-secondary;
+                }
+                Text {
+                    text: Math.round(root.hue) + "°";
+                    font-family: Theme.font-ui;
+                    font-size: 11.5px;
+                    color: Theme.text-muted;
+                }
+            }
+            GradientSlider {
+                value: root.hue / 360.0;
+                track-brush: @linear-gradient(90deg,
+                    #ff3b30 0%,
+                    #ffcc00 17%,
+                    #34c759 33%,
+                    #00c7be 50%,
+                    #007aff 67%,
+                    #af52de 83%,
+                    #ff2d55 100%
+                );
+                changed(v) => {
+                    root.hue = v * 360.0;
+                    root.color-changed(root.hue, root.sat, root.light);
+                }
+            }
+        }
+
+        // Saturation
+        VerticalLayout {
+            spacing: 2px;
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Saturation";
+                    font-family: Theme.font-ui;
+                    font-size: 11.5px;
+                    color: Theme.text-secondary;
+                }
+                Text {
+                    text: Math.round(root.sat) + "%";
+                    font-family: Theme.font-ui;
+                    font-size: 11.5px;
+                    color: Theme.text-muted;
+                }
+            }
+            GradientSlider {
+                value: root.sat / 100.0;
+                track-brush: @linear-gradient(90deg, #808080 0%, Theme.accent 100%);
+                changed(v) => {
+                    root.sat = v * 100.0;
+                    root.color-changed(root.hue, root.sat, root.light);
+                }
+            }
+        }
+
+        // Lightness (15% .. 90%)
+        VerticalLayout {
+            spacing: 2px;
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Lightness";
+                    font-family: Theme.font-ui;
+                    font-size: 11.5px;
+                    color: Theme.text-secondary;
+                }
+                Text {
+                    text: Math.round(root.light) + "%";
+                    font-family: Theme.font-ui;
+                    font-size: 11.5px;
+                    color: Theme.text-muted;
+                }
+            }
+            GradientSlider {
+                value: (root.light - 15.0) / 75.0;
+                track-brush: @linear-gradient(90deg, #262626 0%, Theme.accent 55%, #f0f0f0 100%);
+                changed(v) => {
+                    root.light = 15.0 + v * 75.0;
+                    root.color-changed(root.hue, root.sat, root.light);
+                }
+            }
+        }
+    }
+}

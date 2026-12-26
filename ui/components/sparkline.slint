@@ -1,0 +1,62 @@
+import { Theme } from "../theme.slint";
+
+export component Sparkline inherits Rectangle {
+    in property <string> line-path: "M 0 100 L 100 100";
+    in property <string> fill-path: "M 0 100 L 100 100 L 100 100 L 0 100 Z";
+    in property <color> stroke-color: Theme.accent;
+    in property <bool> show-grid: true;
+
+    border-radius: 6px;
+    background: Theme.is-dark ? #00000024 : #00000006;
+    border-width: 1px;
+    border-color: Theme.card-border;
+    clip: true;
+
+    // Subtle Task-Manager-style horizontal grid lines (25%, 50%, 75%)
+    if root.show-grid : Rectangle {
+        x: 0px;
+        y: parent.height * 0.25;
+        width: parent.width;
+        height: 1px;
+        background: Theme.graph-grid;
+    }
+    if root.show-grid : Rectangle {
+        x: 0px;
+        y: parent.height * 0.50;
+        width: parent.width;
+        height: 1px;
+        background: Theme.graph-grid;
+    }
+    if root.show-grid : Rectangle {
+        x: 0px;
+        y: parent.height * 0.75;
+        width: parent.width;
+        height: 1px;
+        background: Theme.graph-grid;
+    }
+
+    // Translucent area fill
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        commands: root.fill-path;
+        fill: root.stroke-color.with-alpha(0.18);
+    }
+
+    // Crisp live line stroke
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        commands: root.line-path;
+        stroke: root.stroke-color;
+        stroke-width: 1.6px;
+    }
+}
