@@ -128,6 +128,7 @@ pub struct PerfSnapshot {
     pub handles_count: usize,
     pub uptime_secs: u64,
     pub cpu_samples: Vec<f32>,
+    pub cpu_per_core: Vec<f32>,
 
     // Memory
     pub mem_used_bytes: u64,
@@ -158,6 +159,8 @@ pub struct PerfSnapshot {
     pub net_recv_bps: u64,
     pub net_send_bps: u64,
     pub net_samples: Vec<f32>,
+    pub net_raw_mbps_samples: Vec<f32>,
+    pub net_max_label: String,
 
     // Sensor backend diagnostics
     pub pawnio_detected: bool,
@@ -1505,7 +1508,7 @@ pub struct SensorCollector {
     gpu0_hist: RingHistory,
     gpu1_hist: RingHistory,
     disk_hist: RingHistory,
-    net_hist: RingHistory,
+    net_mbps_hist: VecDeque<f32>,
 }
 
 impl SensorCollector {
@@ -1565,13 +1568,21 @@ impl SensorCollector {
             gpu0_hist: RingHistory::new(),
             gpu1_hist: RingHistory::new(),
             disk_hist: RingHistory::new(),
-            net_hist: RingHistory::new(),
+            net_mbps_hist: VecDeque::from(vec![0.0; HISTORY_LEN]),
         }
     }
 
     pub fn collect(&mut self, sys: &mut sysinfo::System, full_perf: bool) -> PerfSnapshot {
         sys.refresh_cpu_usage();
         let cpu_util = sys.global_cpu_usage().clamp(0.0, 100.0);
+        let cpu_per_core: Vec<f32> = if full_perf {
+            sys.cpus()
+                .iter()
+                .map(|c| c.usage().clamp(0.0, 100.0))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let uptime_secs = sysinfo::System::uptime().unwrap_or(0);
         #[cfg(windows)]
         let (process_count, threads_count, handles_count) = win_sensors::read_perf_counts();
@@ -1778,9 +1789,23 @@ impl SensorCollector {
             (g0, None)
         };
 
-        // Scale network history to 0..100 (100 Mbps = full height for calm visual readability).
+        // Dynamic network graph ceiling based on the 60-second window peak.
         let net_total_mbps = ((net_recv.saturating_add(net_send)) as f32 * 8.0) / 1_000_000.0;
-        let net_scaled = (net_total_mbps / 100.0 * 100.0).clamp(0.0, 100.0);
+        if self.net_mbps_hist.len() >= HISTORY_LEN {
+            self.net_mbps_hist.pop_front();
+        }
+        self.net_mbps_hist.push_back(net_total_mbps.max(0.0));
+        let net_raw_mbps_samples: Vec<f32> = self.net_mbps_hist.iter().copied().collect();
+        let peak_mbps = net_raw_mbps_samples
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max);
+        let scale_mbps = choose_net_scale_mbps(peak_mbps);
+        let net_samples: Vec<f32> = net_raw_mbps_samples
+            .iter()
+            .map(|&v| ((v / scale_mbps) * 100.0).clamp(0.0, 100.0))
+            .collect();
+        let net_max_label = format_net_scale_label(scale_mbps);
 
         self.cpu_hist.push(cpu_util);
         self.mem_hist.push(mem_pct);
@@ -1788,7 +1813,6 @@ impl SensorCollector {
         self.gpu1_hist
             .push(gpu1.as_ref().map(|g| g.util_pct).unwrap_or(0.0));
         self.disk_hist.push(disk_pct);
-        self.net_hist.push(net_scaled);
 
         PerfSnapshot {
             cpu_brand: self.cpu_brand.clone(),
@@ -1810,6 +1834,7 @@ impl SensorCollector {
             handles_count,
             uptime_secs,
             cpu_samples: self.cpu_hist.samples(),
+            cpu_per_core,
 
             mem_used_bytes: mem_used,
             mem_total_bytes: mem_total,
@@ -1835,11 +1860,49 @@ impl SensorCollector {
             net_ip_v4: self.net_ip_v4.clone(),
             net_recv_bps: net_recv,
             net_send_bps: net_send,
-            net_samples: self.net_hist.samples(),
+            net_samples,
+            net_raw_mbps_samples,
+            net_max_label,
 
             pawnio_detected: self.pawnio_detected,
             hwinfo_active,
         }
+    }
+}
+
+/// Picks a clean Task-Manager-style ceiling in Mbps for the 60-second network chart.
+pub fn choose_net_scale_mbps(peak_mbps: f32) -> f32 {
+    const STEPS: [f32; 12] = [
+        1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0,
+    ];
+    let target = (peak_mbps * 1.1).max(0.0);
+    for &step in &STEPS {
+        if target <= step {
+            return step;
+        }
+    }
+    (target / 1000.0).ceil() * 1000.0
+}
+
+pub fn format_net_scale_label(scale_mbps: f32) -> String {
+    if scale_mbps >= 1000.0 {
+        let gbps = scale_mbps / 1000.0;
+        if (gbps - gbps.round()).abs() < 0.05 {
+            format!("{:.0} Gbps", gbps)
+        } else {
+            format!("{:.1} Gbps", gbps)
+        }
+    } else {
+        format!("{:.0} Mbps", scale_mbps)
+    }
+}
+
+/// Returns `0` (normal), `1` (warm/warning), or `2` (hot/critical) for temperature coloring.
+pub fn temp_severity(temp_c: Option<f32>, warn_c: f32, hot_c: f32) -> i32 {
+    match temp_c {
+        Some(t) if t >= hot_c => 2,
+        Some(t) if t >= warn_c => 1,
+        _ => 0,
     }
 }
 
@@ -2054,5 +2117,21 @@ mod tests {
         raw.extend_from_slice(&[0, 0]);
 
         assert_eq!(parse_smbios_memory_speed(&raw), Some(6400));
+    }
+
+    #[test]
+    fn chooses_clean_dynamic_network_scales_and_temp_severity() {
+        assert_eq!(choose_net_scale_mbps(0.0), 1.0);
+        assert_eq!(choose_net_scale_mbps(8.0), 10.0);
+        assert_eq!(choose_net_scale_mbps(95.0), 250.0);
+        assert_eq!(choose_net_scale_mbps(850.0), 1000.0);
+        assert_eq!(format_net_scale_label(10.0), "10 Mbps");
+        assert_eq!(format_net_scale_label(1000.0), "1 Gbps");
+        assert_eq!(format_net_scale_label(2500.0), "2.5 Gbps");
+
+        assert_eq!(temp_severity(None, 75.0, 88.0), 0);
+        assert_eq!(temp_severity(Some(60.0), 75.0, 88.0), 0);
+        assert_eq!(temp_severity(Some(78.0), 75.0, 88.0), 1);
+        assert_eq!(temp_severity(Some(91.0), 75.0, 88.0), 2);
     }
 }

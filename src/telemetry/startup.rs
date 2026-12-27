@@ -12,6 +12,7 @@ pub enum StartupScope {
     MachineRegistry32,
     UserFolder,
     MachineFolder,
+    ScheduledTask,
 }
 
 impl StartupScope {
@@ -22,6 +23,7 @@ impl StartupScope {
             StartupScope::MachineRegistry32 => "Registry (HKLM32)",
             StartupScope::UserFolder => "Startup Folder",
             StartupScope::MachineFolder => "Common Startup",
+            StartupScope::ScheduledTask => "Task Scheduler",
         }
     }
 
@@ -31,6 +33,7 @@ impl StartupScope {
             StartupScope::MachineRegistry
                 | StartupScope::MachineRegistry32
                 | StartupScope::MachineFolder
+                | StartupScope::ScheduledTask
         )
     }
 }
@@ -46,6 +49,8 @@ pub struct StartupEntry {
     pub enabled: bool,
     pub requires_admin: bool,
     pub icon: Option<Arc<RawIcon>>,
+    /// Full Task Scheduler path (e.g. `\MyApp\Updater`) when `scope == StartupScope::ScheduledTask`.
+    pub task_path: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +341,7 @@ mod win {
                     enabled,
                     requires_admin: scope.requires_elevation(),
                     icon,
+                    task_path: String::new(),
                 });
             }
             let _ = RegCloseKey(key);
@@ -393,6 +399,7 @@ mod win {
                 enabled,
                 requires_admin: scope.requires_elevation(),
                 icon,
+                task_path: String::new(),
             });
         }
     }
@@ -471,6 +478,190 @@ mod win {
         }
     }
 
+    fn enum_scheduled_logon_tasks(
+        icon_cache: &mut HashMap<String, Option<Arc<RawIcon>>>,
+        out: &mut Vec<StartupEntry>,
+    ) {
+        use windows::core::{Interface, BSTR};
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        use windows::Win32::System::TaskScheduler::{
+            IExecAction, ITaskFolder, ITaskService, TaskScheduler, TASK_ACTION_EXEC,
+            TASK_TRIGGER_LOGON,
+        };
+        use windows::Win32::System::Variant::VARIANT;
+
+        fn walk_folder(
+            folder: &ITaskFolder,
+            depth: usize,
+            icon_cache: &mut HashMap<String, Option<Arc<RawIcon>>>,
+            out: &mut Vec<StartupEntry>,
+        ) {
+            if depth > 4 {
+                return;
+            }
+            unsafe {
+                if let Ok(tasks) = folder.GetTasks(0) {
+                    let count = tasks.Count().unwrap_or(0);
+                    for i in 1..=count {
+                        let Ok(task) = tasks.get_Item(&VARIANT::from(i)) else {
+                            continue;
+                        };
+                        let Ok(def) = task.Definition() else {
+                            continue;
+                        };
+                        let Ok(triggers) = def.Triggers() else {
+                            continue;
+                        };
+                        let mut t_count = 0i32;
+                        let _ = triggers.Count(&mut t_count);
+                        let mut has_logon = false;
+                        for ti in 1..=t_count {
+                            if let Ok(tr) = triggers.get_Item(ti) {
+                                let mut t_type =
+                                    windows::Win32::System::TaskScheduler::TASK_TRIGGER_TYPE2(0);
+                                if tr.Type(&mut t_type).is_ok() && t_type == TASK_TRIGGER_LOGON {
+                                    has_logon = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !has_logon {
+                            continue;
+                        }
+
+                        let task_path = task.Path().map(|b| b.to_string()).unwrap_or_default();
+                        let name = task.Name().map(|b| b.to_string()).unwrap_or_default();
+                        if name.is_empty() || task_path.is_empty() {
+                            continue;
+                        }
+
+                        let enabled = task.Enabled().map(|v| v.as_bool()).unwrap_or(true);
+                        let mut command = String::new();
+                        let mut exe_path = String::new();
+                        if let Ok(actions) = def.Actions() {
+                            let mut a_count = 0i32;
+                            let _ = actions.Count(&mut a_count);
+                            for ai in 1..=a_count {
+                                if let Ok(act) = actions.get_Item(ai) {
+                                    let mut a_type =
+                                        windows::Win32::System::TaskScheduler::TASK_ACTION_TYPE(0);
+                                    if act.Type(&mut a_type).is_ok() && a_type == TASK_ACTION_EXEC {
+                                        if let Ok(exec) = act.cast::<IExecAction>() {
+                                            let mut p_bstr = BSTR::new();
+                                            let _ = exec.Path(&mut p_bstr);
+                                            let p = p_bstr.to_string();
+                                            let mut args_bstr = BSTR::new();
+                                            let _ = exec.Arguments(&mut args_bstr);
+                                            let args = args_bstr.to_string();
+                                            exe_path = extract_exe_path(&p);
+                                            command = if args.trim().is_empty() {
+                                                p
+                                            } else {
+                                                format!("{p} {args}")
+                                            };
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let publisher = query_publisher(&exe_path);
+                        let icon = cached_startup_icon(icon_cache, &exe_path);
+                        out.push(StartupEntry {
+                            name,
+                            publisher,
+                            command,
+                            exe_path,
+                            source_label: StartupScope::ScheduledTask.label().into(),
+                            scope: StartupScope::ScheduledTask,
+                            enabled,
+                            requires_admin: true,
+                            icon,
+                            task_path,
+                        });
+                    }
+                }
+
+                if let Ok(subfolders) = folder.GetFolders(0) {
+                    let f_count = subfolders.Count().unwrap_or(0);
+                    for i in 1..=f_count {
+                        if let Ok(sub) = subfolders.get_Item(&VARIANT::from(i)) {
+                            let path = sub.Path().map(|b| b.to_string()).unwrap_or_default();
+                            let lower = path.to_ascii_lowercase();
+                            // Skip built-in Windows OS maintenance folders so the list stays focused on user/app tasks.
+                            if lower.starts_with(r"\microsoft\windows")
+                                || lower.starts_with(r"\microsoft\office")
+                                || lower == r"\microsoft"
+                            {
+                                continue;
+                            }
+                            walk_folder(&sub, depth + 1, icon_cache, out);
+                        }
+                    }
+                }
+            }
+        }
+
+        unsafe {
+            let Ok(service): Result<ITaskService, _> =
+                CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+            else {
+                return;
+            };
+            if service
+                .Connect(
+                    &VARIANT::default(),
+                    &VARIANT::default(),
+                    &VARIANT::default(),
+                    &VARIANT::default(),
+                )
+                .is_err()
+            {
+                return;
+            }
+            if let Ok(root) = service.GetFolder(&BSTR::from("\\")) {
+                walk_folder(&root, 0, icon_cache, out);
+            }
+        }
+    }
+
+    fn set_scheduled_task_enabled(task_path: &str, enabled: bool) -> Result<(), String> {
+        use windows::core::BSTR;
+        use windows::Win32::Foundation::VARIANT_BOOL;
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
+        use windows::Win32::System::Variant::VARIANT;
+
+        let (folder_path, task_name) = match task_path.rfind('\\') {
+            Some(0) => ("\\", &task_path[1..]),
+            Some(idx) => (&task_path[..idx], &task_path[idx + 1..]),
+            None => ("\\", task_path),
+        };
+        unsafe {
+            let service: ITaskService =
+                CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("Failed to open Task Scheduler: {e}"))?;
+            service
+                .Connect(
+                    &VARIANT::default(),
+                    &VARIANT::default(),
+                    &VARIANT::default(),
+                    &VARIANT::default(),
+                )
+                .map_err(|e| format!("Failed to connect to Task Scheduler: {e}"))?;
+            let folder = service
+                .GetFolder(&BSTR::from(folder_path))
+                .map_err(|e| format!("Could not open task folder '{folder_path}': {e}"))?;
+            let task = folder
+                .GetTask(&BSTR::from(task_name))
+                .map_err(|e| format!("Could not find task '{task_name}': {e}"))?;
+            task.SetEnabled(VARIANT_BOOL::from(enabled))
+                .map_err(|e| format!("Failed to update scheduled task '{task_name}': {e}"))?;
+            Ok(())
+        }
+    }
+
     pub fn list_startup_entries() -> Vec<StartupEntry> {
         let mut out = Vec::new();
         let mut icon_cache: HashMap<String, Option<Arc<RawIcon>>> = HashMap::with_capacity(32);
@@ -522,13 +713,27 @@ mod win {
             );
         }
 
+        enum_scheduled_logon_tasks(&mut icon_cache, &mut out);
+
         out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
         out
     }
 
-    pub fn set_startup_enabled(scope: StartupScope, name: &str, enabled: bool) -> Result<(), String> {
+    pub fn set_startup_enabled(
+        scope: StartupScope,
+        name: &str,
+        task_path: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
         if scope.requires_elevation() && !is_elevated() {
-            return Err("Administrator rights required to change machine-wide startup apps.".into());
+            return Err(
+                "Administrator rights required to change machine-wide startup apps or scheduled tasks."
+                    .into(),
+            );
+        }
+        if scope == StartupScope::ScheduledTask {
+            let path = if task_path.is_empty() { name } else { task_path };
+            return set_scheduled_task_enabled(path, enabled);
         }
         let (root, approved_subkey) = match scope {
             StartupScope::UserRegistry => (HKEY_CURRENT_USER, APPROVED_RUN),
@@ -536,6 +741,7 @@ mod win {
             StartupScope::MachineRegistry32 => (HKEY_LOCAL_MACHINE, APPROVED_RUN32),
             StartupScope::UserFolder => (HKEY_CURRENT_USER, APPROVED_FOLDER),
             StartupScope::MachineFolder => (HKEY_LOCAL_MACHINE, APPROVED_FOLDER),
+            StartupScope::ScheduledTask => unreachable!(),
         };
         write_approved_flag(root, approved_subkey, name, enabled)
     }
@@ -595,14 +801,19 @@ pub fn list_startup_entries() -> Vec<StartupEntry> {
     }
 }
 
-pub fn set_startup_enabled(scope: StartupScope, name: &str, enabled: bool) -> Result<(), String> {
+pub fn set_startup_enabled(
+    scope: StartupScope,
+    name: &str,
+    task_path: &str,
+    enabled: bool,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
-        win::set_startup_enabled(scope, name, enabled)
+        win::set_startup_enabled(scope, name, task_path, enabled)
     }
     #[cfg(not(windows))]
     {
-        let _ = (scope, name, enabled);
+        let _ = (scope, name, task_path, enabled);
         Err("Startup management is Windows-only.".into())
     }
 }
@@ -645,6 +856,7 @@ mod tests {
                 enabled: false,
                 requires_admin: false,
                 icon: None,
+                task_path: String::new(),
             },
             StartupEntry {
                 name: "Nearby Share".into(),
@@ -656,6 +868,7 @@ mod tests {
                 enabled: true,
                 requires_admin: true,
                 icon: None,
+                task_path: String::new(),
             },
             StartupEntry {
                 name: "AppAlpha".into(),
@@ -667,6 +880,7 @@ mod tests {
                 enabled: true,
                 requires_admin: false,
                 icon: None,
+                task_path: String::new(),
             },
         ];
 

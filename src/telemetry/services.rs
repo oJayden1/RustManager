@@ -17,6 +17,32 @@ pub enum ServiceAction {
     Restart,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceStartupType {
+    Automatic,
+    Manual,
+    Disabled,
+}
+
+impl ServiceStartupType {
+    pub fn from_index(idx: i32) -> Option<Self> {
+        match idx {
+            0 => Some(ServiceStartupType::Automatic),
+            1 => Some(ServiceStartupType::Manual),
+            2 => Some(ServiceStartupType::Disabled),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ServiceStartupType::Automatic => "Automatic",
+            ServiceStartupType::Manual => "Manual",
+            ServiceStartupType::Disabled => "Disabled",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ServiceFilter {
     #[default]
@@ -172,15 +198,15 @@ mod win {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, ERROR_MORE_DATA};
     use windows::Win32::System::Services::{
-        CloseServiceHandle, ControlService, EnumServicesStatusExW, OpenSCManagerW, OpenServiceW,
-        QueryServiceConfigW, QueryServiceStatusEx, StartServiceW, ENUM_SERVICE_STATUS_PROCESSW,
-        QUERY_SERVICE_CONFIGW, SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_ENUMERATE_SERVICE,
-        SC_STATUS_PROCESS_INFO, SERVICE_AUTO_START, SERVICE_BOOT_START, SERVICE_CONTROL_STOP,
-        SERVICE_DEMAND_START, SERVICE_DISABLED, SERVICE_PAUSE_PENDING, SERVICE_PAUSED,
+        ChangeServiceConfigW, CloseServiceHandle, ControlService, EnumServicesStatusExW,
+        OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatusEx, StartServiceW,
+        ENUM_SERVICE_STATUS_PROCESSW, QUERY_SERVICE_CONFIGW, SC_ENUM_PROCESS_INFO, SC_HANDLE,
+        SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_AUTO_START,
+        SERVICE_BOOT_START, SERVICE_CHANGE_CONFIG, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START,
+        SERVICE_DISABLED, SERVICE_ERROR, SERVICE_NO_CHANGE, SERVICE_PAUSE_PENDING, SERVICE_PAUSED,
         SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
         SERVICE_START_PENDING, SERVICE_STATE_ALL, SERVICE_STATUS, SERVICE_STATUS_PROCESS,
-        SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_SYSTEM_START,
-        SERVICE_WIN32,
+        SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_SYSTEM_START, SERVICE_WIN32,
     };
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -427,6 +453,51 @@ mod win {
             }
         }
     }
+    pub fn set_service_startup_type(
+        name: &str,
+        startup: ServiceStartupType,
+    ) -> Result<(), String> {
+        if !is_elevated() {
+            return Err("Administrator rights required to change service startup type.".into());
+        }
+        let name_w = to_wide(name);
+        let start_type = match startup {
+            ServiceStartupType::Automatic => SERVICE_AUTO_START,
+            ServiceStartupType::Manual => SERVICE_DEMAND_START,
+            ServiceStartupType::Disabled => SERVICE_DISABLED,
+        };
+        unsafe {
+            let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ENUMERATE_SERVICE)
+                .map_err(|_| "Failed to open Service Control Manager.".to_string())?;
+            let _scm_guard = ScHandleGuard(scm);
+
+            let svc =
+                OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_CHANGE_CONFIG).map_err(|_| {
+                    if GetLastError() == ERROR_ACCESS_DENIED {
+                        format!("Access denied changing startup type for '{name}'.")
+                    } else {
+                        format!("Could not open service '{name}'.")
+                    }
+                })?;
+            let _svc_guard = ScHandleGuard(svc);
+
+            ChangeServiceConfigW(
+                svc,
+                windows::Win32::System::Services::ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+                start_type,
+                SERVICE_ERROR(SERVICE_NO_CHANGE),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                PCWSTR::null(),
+            )
+            .map_err(|e| format!("Failed to set '{name}' to {}: {e}", startup.label()))?;
+            Ok(())
+        }
+    }
 }
 
 pub fn list_services() -> Result<Vec<ServiceEntry>, String> {
@@ -449,6 +520,18 @@ pub fn perform_service_action(name: &str, action: ServiceAction) -> Result<(), S
     {
         let _ = (name, action);
         Err("Service control is Windows-only.".into())
+    }
+}
+
+pub fn set_service_startup_type(name: &str, startup: ServiceStartupType) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win::set_service_startup_type(name, startup)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (name, startup);
+        Err("Service configuration is Windows-only.".into())
     }
 }
 

@@ -34,9 +34,11 @@ use crate::platform::win32_style;
 use crate::telemetry::processes::{
     self, format_bytes, format_rate, ProcessPriority, ProcessSortColumn,
 };
-use crate::telemetry::sensors::{build_svg_paths, format_mbps, format_uptime, PerfSnapshot};
+use crate::telemetry::sensors::{
+    build_svg_paths, format_mbps, format_uptime, temp_severity, PerfSnapshot,
+};
 use crate::telemetry::services::{
-    self, ServiceAction, ServiceEntry, ServiceFilter, ServiceSortColumn,
+    self, ServiceAction, ServiceEntry, ServiceFilter, ServiceSortColumn, ServiceStartupType,
 };
 use crate::telemetry::startup::{self, StartupEntry, StartupFilter, StartupSortColumn};
 use crate::telemetry::{StatusBarSummary, TelemetrySnapshot, TelemetryWorker, WorkerCommand};
@@ -266,6 +268,7 @@ fn format_opt_mhz(m: Option<u32>) -> String {
 fn apply_summary_bar(ui: &AppWindow, s: &StatusBarSummary) {
     ui.set_bar_cpu(format!("{:.0}%", s.cpu_pct).into());
     ui.set_bar_cpu_temp(format_opt_temp(s.cpu_temp_c).into());
+    ui.set_bar_cpu_temp_level(temp_severity(s.cpu_temp_c, 75.0, 88.0));
     if s.mem_total_bytes > 0 {
         ui.set_bar_ram(
             format!(
@@ -278,6 +281,7 @@ fn apply_summary_bar(ui: &AppWindow, s: &StatusBarSummary) {
     }
     ui.set_bar_gpu(format!("{:.0}%", s.gpu_pct).into());
     ui.set_bar_gpu_temp(format_opt_temp(s.gpu_temp_c).into());
+    ui.set_bar_gpu_temp_level(temp_severity(s.gpu_temp_c, 75.0, 88.0));
 }
 
 fn perf_snapshot_to_slint(p: &PerfSnapshot, chart_w: f32, chart_h: f32) -> PerfData {
@@ -287,6 +291,9 @@ fn perf_snapshot_to_slint(p: &PerfSnapshot, chart_w: f32, chart_h: f32) -> PerfD
     let (gpu1_line, gpu1_fill) = build_svg_paths(&p.gpu1_samples, chart_w, chart_h);
     let (disk_line, disk_fill) = build_svg_paths(&p.disk_samples, chart_w, chart_h);
     let (net_line, net_fill) = build_svg_paths(&p.net_samples, chart_w, chart_h);
+
+    let max_drive_temp = p.drive_temps.iter().map(|d| d.temp_c as f32).reduce(f32::max);
+    let drive_temp_level = temp_severity(max_drive_temp, 60.0, 75.0);
 
     let drive_temps_text = if p.drive_temps.is_empty() {
         "—".into()
@@ -354,6 +361,7 @@ fn perf_snapshot_to_slint(p: &PerfSnapshot, chart_w: f32, chart_h: f32) -> PerfD
         cpu_clock_text: format_opt_ghz(p.cpu_clock_ghz).into(),
         cpu_base_text: format_opt_ghz(p.cpu_base_ghz).into(),
         cpu_temp_text: format_opt_temp(p.cpu_temp_c).into(),
+        cpu_temp_level: temp_severity(p.cpu_temp_c, 75.0, 88.0),
         cpu_power_text: format_opt_watts(p.cpu_power_w).into(),
         cpu_temp_source: p.cpu_temp_source.clone().into(),
         cpu_sensor_status: p.cpu_sensor_status.clone().into(),
@@ -364,6 +372,7 @@ fn perf_snapshot_to_slint(p: &PerfSnapshot, chart_w: f32, chart_h: f32) -> PerfD
         uptime_text: format_uptime(p.uptime_secs).into(),
         cpu_line: cpu_line.into(),
         cpu_fill: cpu_fill.into(),
+        cpu_core_utils: ModelRc::new(VecModel::from(p.cpu_per_core.clone())),
 
         mem_util_text: format!("{:.0}%", p.mem_util_pct).into(),
         mem_util_ratio: (p.mem_util_pct / 100.0).clamp(0.0, 1.0),
@@ -389,6 +398,7 @@ fn perf_snapshot_to_slint(p: &PerfSnapshot, chart_w: f32, chart_h: f32) -> PerfD
         gpu0_util_text: format!("{:.0}%", p.gpu0.util_pct).into(),
         gpu0_vram_text: g0_vram.into(),
         gpu0_temp_text: format_opt_temp(p.gpu0.temp_c).into(),
+        gpu0_temp_level: temp_severity(p.gpu0.temp_c, 75.0, 88.0),
         gpu0_hotspot_text: format_opt_temp(p.gpu0.hotspot_temp_c).into(),
         gpu0_core_clock_text: format_opt_mhz(p.gpu0.core_clock_mhz).into(),
         gpu0_mem_clock_text: format_opt_mhz(p.gpu0.mem_clock_mhz).into(),
@@ -406,6 +416,7 @@ fn perf_snapshot_to_slint(p: &PerfSnapshot, chart_w: f32, chart_h: f32) -> PerfD
             .into(),
         gpu1_vram_text: g1_vram.into(),
         gpu1_temp_text: format_opt_temp(g1_ref.and_then(|g| g.temp_c)).into(),
+        gpu1_temp_level: temp_severity(g1_ref.and_then(|g| g.temp_c), 75.0, 88.0),
         gpu1_hotspot_text: format_opt_temp(g1_ref.and_then(|g| g.hotspot_temp_c)).into(),
         gpu1_core_clock_text: format_opt_mhz(g1_ref.and_then(|g| g.core_clock_mhz)).into(),
         gpu1_mem_clock_text: format_opt_mhz(g1_ref.and_then(|g| g.mem_clock_mhz)).into(),
@@ -418,6 +429,7 @@ fn perf_snapshot_to_slint(p: &PerfSnapshot, chart_w: f32, chart_h: f32) -> PerfD
         disk_read_text: format_rate(p.disk_read_bps).into(),
         disk_write_text: format_rate(p.disk_write_bps).into(),
         drive_temps_text: drive_temps_text.into(),
+        drive_temp_level,
         disk_line: disk_line.into(),
         disk_fill: disk_fill.into(),
 
@@ -425,6 +437,7 @@ fn perf_snapshot_to_slint(p: &PerfSnapshot, chart_w: f32, chart_h: f32) -> PerfD
         net_ip_text: p.net_ip_v4.clone().into(),
         net_recv_text: format_mbps(p.net_recv_bps).into(),
         net_send_text: format_mbps(p.net_send_bps).into(),
+        net_max_label: p.net_max_label.clone().into(),
         net_line: net_line.into(),
         net_fill: net_fill.into(),
 
@@ -790,6 +803,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     cpu_high: p.cpu_pct >= 5.0,
                                     group_count: p.group_count as i32,
                                     is_critical,
+                                    is_group_child: p.is_group_child,
+                                    is_expanded: p.is_expanded,
                                 }
                             })
                             .collect();
@@ -1028,13 +1043,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Filter/sort/group state for Processes
+    // Filter/sort/group/expanded state for Processes
     let filter_state = Arc::new(Mutex::new((
         String::new(),
         Some(ProcessSortColumn::Cpu),
         true,
         initial_cfg.group_processes_by_app,
+        std::collections::HashSet::<String>::new(),
     )));
+    let affinity_state: Arc<Mutex<(u64, usize)>> = Arc::new(Mutex::new((0, 0)));
 
     // Cached lists + filter/sort states for Startup Apps and Services
     let startup_cache: Arc<Mutex<Vec<StartupEntry>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1262,6 +1279,49 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // Performance chart hover tooltip query (zero work when not hovering)
+    {
+        let last_perf_c = Arc::clone(&last_perf);
+        let cfg_c = Arc::clone(&cfg);
+        ui.on_perf_query_hover(move |dev, norm_x| {
+            let guard = last_perf_c.lock().unwrap();
+            let Some(perf) = guard.as_ref() else {
+                return "".into();
+            };
+            let samples: &[f32] = match dev {
+                0 => &perf.cpu_samples,
+                1 => &perf.mem_samples,
+                2 => &perf.gpu0_samples,
+                3 => &perf.gpu1_samples,
+                4 => &perf.disk_samples,
+                5 => &perf.net_raw_mbps_samples,
+                _ => return "".into(),
+            };
+            if samples.is_empty() {
+                return "".into();
+            }
+            let max_idx = samples.len() - 1;
+            let idx = ((norm_x.clamp(0.0, 1.0) * max_idx as f32).round() as usize).min(max_idx);
+            let interval_s = (cfg_c.lock().unwrap().refresh_interval_ms as f32) / 1000.0;
+            let ago_s = ((max_idx - idx) as f32 * interval_s).round() as u32;
+            let time_str = if ago_s == 0 {
+                "Now".to_string()
+            } else {
+                format!("{ago_s}s ago")
+            };
+            let val = samples[idx];
+            if dev == 5 {
+                if val >= 1000.0 {
+                    format!("{time_str}  •  {:.2} Gbps", val / 1000.0).into()
+                } else {
+                    format!("{time_str}  •  {val:.1} Mbps").into()
+                }
+            } else {
+                format!("{time_str}  •  {val:.1}%").into()
+            }
+        });
+    }
+
     {
         let cfg_c = Arc::clone(&cfg);
         ui.on_nav_collapsed_changed(move |collapsed| {
@@ -1283,6 +1343,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 sort_col: st.1,
                 sort_desc: st.2,
                 group_apps: st.3,
+                expanded_groups: st.4.clone(),
             });
         });
     }
@@ -1302,6 +1363,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 sort_col: st.1,
                 sort_desc: st.2,
                 group_apps: st.3,
+                expanded_groups: st.4.clone(),
             });
         });
     }
@@ -1322,6 +1384,103 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 sort_col: st.1,
                 sort_desc: st.2,
                 group_apps: st.3,
+                expanded_groups: st.4.clone(),
+            });
+        });
+    }
+    {
+        let worker_c = Arc::clone(&worker);
+        let fs_c = Arc::clone(&filter_state);
+        ui.on_process_toggle_group_expand(move |name| {
+            let key = name.to_string().to_ascii_lowercase();
+            let mut st = fs_c.lock().unwrap();
+            if !st.4.remove(&key) {
+                st.4.insert(key);
+            }
+            worker_c.send(WorkerCommand::SetProcessFilter {
+                query: st.0.clone(),
+                sort_col: st.1,
+                sort_desc: st.2,
+                group_apps: st.3,
+                expanded_groups: st.4.clone(),
+            });
+        });
+    }
+    {
+        let worker_c = Arc::clone(&worker);
+        ui.on_process_pause_changed(move |paused| {
+            worker_c.send(WorkerCommand::SetPaused(paused));
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_c = Arc::clone(&cfg);
+        let worker_c = Arc::clone(&worker);
+        ui.on_process_pick_window(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            if ui.get_process_picking_window() {
+                return;
+            }
+            ui.set_process_picking_window(true);
+            set_process_status(
+                &ui,
+                "Click any window on screen to select its process (Esc to cancel)...",
+                false,
+            );
+            let own_pid = std::process::id();
+            let weak_in = weak.clone();
+            let cfg_in = Arc::clone(&cfg_c);
+            let worker_in = Arc::clone(&worker_c);
+            std::thread::spawn(move || {
+                let res = processes::pick_window_pid(own_pid);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak_in.upgrade() {
+                        ui.set_process_picking_window(false);
+                        let guard = cfg_in.lock().unwrap();
+                        win32_style::restore_and_focus(
+                            ui.window(),
+                            guard.always_on_top,
+                            guard.window_maximized,
+                        );
+                        drop(guard);
+                        match res {
+                            Ok(pid) => {
+                                let model = ui.get_process_rows();
+                                let mut found_idx: Option<i32> = None;
+                                for i in 0..model.row_count() {
+                                    if let Some(row) = model.row_data(i) {
+                                        if row.pid == pid as i32 {
+                                            found_idx = Some(i as i32);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(idx) = found_idx {
+                                    ui.invoke_select_process_row(idx);
+                                    set_process_status(
+                                        &ui,
+                                        format!("Selected window owner (PID {pid})."),
+                                        false,
+                                    );
+                                } else {
+                                    set_process_status(
+                                        &ui,
+                                        format!(
+                                            "Picked PID {pid}. Clear filters or switch to Flat view to inspect it."
+                                        ),
+                                        false,
+                                    );
+                                    worker_in.send(WorkerCommand::RefreshOnce);
+                                }
+                            }
+                            Err(msg) => {
+                                set_process_status(&ui, msg, false);
+                            }
+                        }
+                    }
+                });
             });
         });
     }
@@ -1446,6 +1605,133 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     {
         let weak = ui.as_weak();
+        let worker_c = Arc::clone(&worker);
+        ui.on_process_toggle_suspend(move |pid, suspend| {
+            let res = processes::set_process_suspended(pid as u32, suspend);
+            if let Some(ui) = weak.upgrade() {
+                match res {
+                    Ok(()) => {
+                        set_process_status(
+                            &ui,
+                            format!(
+                                "{} PID {pid}.",
+                                if suspend { "Suspended" } else { "Resumed" }
+                            ),
+                            false,
+                        );
+                        worker_c.send(WorkerCommand::RefreshOnce);
+                    }
+                    Err(msg) => {
+                        set_process_status(&ui, msg, true);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let aff_c = Arc::clone(&affinity_state);
+        ui.on_process_open_affinity(move |pid, name| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            match processes::get_process_affinity(pid as u32) {
+                Ok((proc_mask, sys_mask)) => {
+                    let core_count = (64 - sys_mask.leading_zeros() as usize).clamp(1, 64);
+                    let mut cores = Vec::with_capacity(core_count);
+                    for i in 0..core_count {
+                        cores.push(((proc_mask >> i) & 1) != 0);
+                    }
+                    *aff_c.lock().unwrap() = (sys_mask, core_count);
+                    ui.set_process_affinity_pid(pid);
+                    ui.set_process_affinity_name(name);
+                    ui.set_process_affinity_cores(ModelRc::new(VecModel::from(cores)));
+                    ui.set_process_affinity_open(true);
+                }
+                Err(msg) => {
+                    set_process_status(&ui, msg, true);
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_process_toggle_affinity_core(move |core_idx| {
+            if let Some(ui) = weak.upgrade() {
+                let model = ui.get_process_affinity_cores();
+                let idx = core_idx as usize;
+                if let Some(cur) = model.row_data(idx) {
+                    model.set_row_data(idx, !cur);
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let aff_c = Arc::clone(&affinity_state);
+        ui.on_process_select_all_affinity_cores(move || {
+            if let Some(ui) = weak.upgrade() {
+                let (sys_mask, core_count) = *aff_c.lock().unwrap();
+                let model = ui.get_process_affinity_cores();
+                for i in 0..core_count.min(model.row_count()) {
+                    model.set_row_data(i, ((sys_mask >> i) & 1) != 0);
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_process_apply_affinity(move |pid| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let model = ui.get_process_affinity_cores();
+            let mut mask = 0u64;
+            for i in 0..model.row_count().min(64) {
+                if model.row_data(i).unwrap_or(false) {
+                    mask |= 1u64 << i;
+                }
+            }
+            match processes::set_process_affinity(pid as u32, mask) {
+                Ok(()) => {
+                    set_process_status(
+                        &ui,
+                        format!("Updated CPU affinity for PID {pid} ({} core(s)).", mask.count_ones()),
+                        false,
+                    );
+                }
+                Err(msg) => {
+                    set_process_status(&ui, msg, true);
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_process_copy_cmdline(move |pid| {
+            if let Some(ui) = weak.upgrade() {
+                match processes::get_process_command_line(pid as u32) {
+                    Ok(cmd) => match copy_to_clipboard(&cmd) {
+                        Ok(()) => set_process_status(&ui, format!("Copied command line: {cmd}"), false),
+                        Err(msg) => set_process_status(&ui, msg, true),
+                    },
+                    Err(msg) => set_process_status(&ui, msg, true),
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_process_search_online(move |name| {
+            if let Err(msg) = processes::search_process_online(name.as_str()) {
+                if let Some(ui) = weak.upgrade() {
+                    set_process_status(&ui, msg, true);
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
         ui.on_process_copy_text(move |txt, label| {
             let res = copy_to_clipboard(txt.as_str());
             if let Some(ui) = weak.upgrade() {
@@ -1534,7 +1820,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let Some(entry) = target else {
                 return;
             };
-            let res = startup::set_startup_enabled(entry.scope, &entry.name, enabled);
+            let res = startup::set_startup_enabled(
+                entry.scope,
+                &entry.name,
+                &entry.task_path,
+                enabled,
+            );
             if let Some(ui) = weak.upgrade() {
                 match res {
                     Ok(()) => {
@@ -1658,6 +1949,41 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 .collect();
                             ui.set_service_total_count(total as i32);
                             sync_model_rc(&ui.get_service_rows(), mapped);
+                        }
+                    }
+                });
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let rsv = reload_services.clone();
+        ui.on_service_set_startup(move |name, st_idx| {
+            let Some(startup_type) = ServiceStartupType::from_index(st_idx) else {
+                return;
+            };
+            let name_s = name.to_string();
+            let weak_in = weak.clone();
+            let rsv_in = rsv.clone();
+            std::thread::spawn(move || {
+                let res = services::set_service_startup_type(&name_s, startup_type);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak_in.upgrade() {
+                        match res {
+                            Ok(()) => {
+                                set_service_status(
+                                    &ui,
+                                    format!(
+                                        "Set '{name_s}' startup type to {}.",
+                                        startup_type.label()
+                                    ),
+                                    false,
+                                );
+                                rsv_in();
+                            }
+                            Err(msg) => {
+                                set_service_status(&ui, msg, true);
+                            }
                         }
                     }
                 });

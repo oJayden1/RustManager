@@ -9,6 +9,7 @@ export struct PerfData {
     cpu-clock-text: string,
     cpu-base-text: string,
     cpu-temp-text: string,
+    cpu-temp-level: int,
     cpu-power-text: string,
     cpu-temp-source: string,
     cpu-sensor-status: string,
@@ -19,6 +20,7 @@ export struct PerfData {
     uptime-text: string,
     cpu-line: string,
     cpu-fill: string,
+    cpu-core-utils: [float],
 
     // Memory
     mem-util-text: string,
@@ -37,6 +39,7 @@ export struct PerfData {
     gpu0-util-text: string,
     gpu0-vram-text: string,
     gpu0-temp-text: string,
+    gpu0-temp-level: int,
     gpu0-hotspot-text: string,
     gpu0-core-clock-text: string,
     gpu0-mem-clock-text: string,
@@ -52,6 +55,7 @@ export struct PerfData {
     gpu1-util-text: string,
     gpu1-vram-text: string,
     gpu1-temp-text: string,
+    gpu1-temp-level: int,
     gpu1-hotspot-text: string,
     gpu1-core-clock-text: string,
     gpu1-mem-clock-text: string,
@@ -65,6 +69,7 @@ export struct PerfData {
     disk-read-text: string,
     disk-write-text: string,
     drive-temps-text: string,
+    drive-temp-level: int,
     disk-line: string,
     disk-fill: string,
 
@@ -73,6 +78,7 @@ export struct PerfData {
     net-ip-text: string,
     net-recv-text: string,
     net-send-text: string,
+    net-max-label: string,
     net-line: string,
     net-fill: string,
 
@@ -153,6 +159,7 @@ component StatTile inherits FluentCard {
     in property <string> label;
     in property <string> value;
     in property <string> detail: "";
+    in property <int> severity: 0; // 0=normal, 1=warn, 2=hot
 
     height: 68px;
     horizontal-stretch: 1;
@@ -176,7 +183,11 @@ component StatTile inherits FluentCard {
             font-family: Theme.font-ui;
             font-size: 16px;
             font-weight: 600;
-            color: Theme.text-primary;
+            color: root.severity == 2
+                ? Theme.status-bad
+                : root.severity == 1
+                    ? Theme.status-warn
+                    : Theme.text-primary;
             overflow: elide;
         }
 
@@ -193,8 +204,11 @@ component StatTile inherits FluentCard {
 export component PerformancePage inherits Rectangle {
     in property <PerfData> data;
     in-out property <int> selected-device: 0; // 0=CPU,1=Mem,2=GPU0,3=GPU1,4=Disk,5=Net
+    in-out property <bool> show-per-core: false;
+    in-out property <string> hover-text: "";
 
     callback chart-resized(float, float);
+    pure callback query-hover-sample(int, float) -> string;
 
     background: transparent;
 
@@ -309,29 +323,62 @@ export component PerformancePage inherits Rectangle {
                     }
                 }
 
-                Text {
-                    text: root.selected-device == 0 ? root.data.cpu-util-text
-                        : root.selected-device == 1 ? root.data.mem-util-text
-                        : root.selected-device == 2 ? root.data.gpu0-util-text
-                        : root.selected-device == 3 ? root.data.gpu1-util-text
-                        : root.selected-device == 4 ? root.data.disk-active-text
-                        : root.data.net-recv-text;
-                    font-family: Theme.font-ui;
-                    font-size: 28px;
-                    font-weight: 600;
-                    color: Theme.accent;
-                    vertical-alignment: center;
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+
+                    if root.selected-device == 0 : Rectangle {
+                        height: 28px;
+                        border-radius: 6px;
+                        background: root.show-per-core ? Theme.accent-subtle : (core-btn.has-hover ? Theme.card-hover : Theme.card-bg);
+                        border-width: 1px;
+                        border-color: root.show-per-core ? Theme.accent : Theme.card-border;
+                        y: (parent.height - self.height) / 2;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: root.show-per-core ? "Per-core" : "Overall";
+                                font-family: Theme.font-ui;
+                                font-size: 12px;
+                                font-weight: root.show-per-core ? 600 : 400;
+                                color: root.show-per-core ? Theme.accent : Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        core-btn := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.show-per-core = !root.show-per-core; }
+                        }
+                    }
+
+                    Text {
+                        text: root.selected-device == 0 ? root.data.cpu-util-text
+                            : root.selected-device == 1 ? root.data.mem-util-text
+                            : root.selected-device == 2 ? root.data.gpu0-util-text
+                            : root.selected-device == 3 ? root.data.gpu1-util-text
+                            : root.selected-device == 4 ? root.data.disk-active-text
+                            : root.data.net-recv-text;
+                        font-family: Theme.font-ui;
+                        font-size: 28px;
+                        font-weight: 600;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                    }
                 }
             }
 
-            Sparkline {
+            if !(root.selected-device == 0 && root.show-per-core) : Sparkline {
                 vertical-stretch: 1;
                 min-height: 155px;
                 chart-w: root.data.chart-w;
                 chart-h: root.data.chart-h;
-                max-label: root.selected-device == 5 ? "100 Mbps" : "100%";
+                max-label: root.selected-device == 5 ? root.data.net-max-label : "100%";
                 min-label: root.selected-device == 5 ? "0" : "0%";
                 span-label: "60 seconds";
+                hover-label: root.hover-text;
                 line-path: root.selected-device == 0 ? root.data.cpu-line
                     : root.selected-device == 1 ? root.data.mem-line
                     : root.selected-device == 2 ? root.data.gpu0-line
@@ -345,6 +392,77 @@ export component PerformancePage inherits Rectangle {
                     : root.selected-device == 4 ? root.data.disk-fill
                     : root.data.net-fill;
                 viewport-resized(w, h) => { root.chart-resized(w, h); }
+                hover-changed(norm-x) => {
+                    root.hover-text = norm-x < 0 ? "" : root.query-hover-sample(root.selected-device, norm-x);
+                }
+            }
+
+            if root.selected-device == 0 && root.show-per-core : core-grid := FluentCard {
+                vertical-stretch: 1;
+                min-height: 155px;
+                clip: true;
+
+                property <int> cols: root.data.cpu-core-utils.length > 16 ? 8
+                    : root.data.cpu-core-utils.length > 8 ? 4
+                    : root.data.cpu-core-utils.length > 4 ? 4
+                    : max(1, root.data.cpu-core-utils.length);
+                property <int> row-count: max(1, Math.ceil(root.data.cpu-core-utils.length / self.cols));
+
+                Rectangle {
+                    x: 10px;
+                    y: 10px;
+                    width: parent.width - 20px;
+                    height: parent.height - 20px;
+                    background: transparent;
+
+                    for util[idx] in root.data.cpu-core-utils : Rectangle {
+                        property <int> c: Math.mod(idx, core-grid.cols);
+                        property <int> r: Math.floor(idx / core-grid.cols);
+                        property <length> cell-w: (parent.width - (core-grid.cols - 1) * 6px) / core-grid.cols;
+                        property <length> cell-h: (parent.height - (core-grid.row-count - 1) * 6px) / core-grid.row-count;
+
+                        x: self.c * (self.cell-w + 6px);
+                        y: self.r * (self.cell-h + 6px);
+                        width: self.cell-w;
+                        height: self.cell-h;
+                        border-radius: 6px;
+                        background: Theme.is-dark ? #00000028 : #00000008;
+                        border-width: 1px;
+                        border-color: Theme.card-border;
+                        clip: true;
+
+                        // Subtle bottom fill proportional to core utilization
+                        Rectangle {
+                            x: 0px;
+                            y: parent.height * (1.0 - max(0.0, min(1.0, util / 100.0)));
+                            width: parent.width;
+                            height: parent.height * max(0.0, min(1.0, util / 100.0));
+                            background: Theme.accent.with-alpha(0.24);
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            alignment: space-between;
+
+                            Text {
+                                text: "CPU " + idx;
+                                font-family: Theme.font-ui;
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: Math.round(util) + "%";
+                                font-family: Theme.font-ui;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: util >= 85.0 ? Theme.status-warn : Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
             }
 
             // CPU Metrics
@@ -362,6 +480,7 @@ export component PerformancePage inherits Rectangle {
                         label: "Package Temp";
                         value: root.data.cpu-temp-text;
                         detail: "Source: " + root.data.cpu-temp-source;
+                        severity: root.data.cpu-temp-level;
                     }
                     StatTile {
                         label: "Package Power";
@@ -460,6 +579,7 @@ export component PerformancePage inherits Rectangle {
                         label: "Temperature";
                         value: root.data.gpu0-temp-text;
                         detail: "Hotspot: " + root.data.gpu0-hotspot-text;
+                        severity: root.data.gpu0-temp-level;
                     }
                     StatTile {
                         label: "Power Draw";
@@ -491,6 +611,7 @@ export component PerformancePage inherits Rectangle {
                         label: "Temperature";
                         value: root.data.gpu1-temp-text;
                         detail: "Hotspot: " + root.data.gpu1-hotspot-text;
+                        severity: root.data.gpu1-temp-level;
                     }
                     StatTile {
                         label: "Power Draw";
@@ -542,7 +663,11 @@ export component PerformancePage inherits Rectangle {
                             font-family: Theme.font-ui;
                             font-size: 14px;
                             font-weight: 600;
-                            color: Theme.text-primary;
+                            color: root.data.drive-temp-level == 2
+                                ? Theme.status-bad
+                                : root.data.drive-temp-level == 1
+                                    ? Theme.status-warn
+                                    : Theme.text-primary;
                             overflow: elide;
                         }
                     }

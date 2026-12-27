@@ -85,6 +85,7 @@ export component ServicesPage inherits Rectangle {
     in property <int> total-count: 0;
     in-out property <string> selected-name: "";
     in-out property <bool> selected-running: false;
+    in-out property <string> selected-startup: "";
     in-out property <int> state-filter: 0; // 0=All, 1=Running, 2=Stopped
     in-out property <string> search-text: "";
     in-out property <int> sort-column: -1; // -1=None, 0=DisplayName,1=ServiceName,2=Status,3=Startup,4=PID
@@ -97,6 +98,7 @@ export component ServicesPage inherits Rectangle {
     callback sort-changed(int, int); // (column, sort-dir)
     callback refresh-clicked();
     callback service-action(string, int);
+    callback service-set-startup(string, int); // 0=Auto, 1=Manual, 2=Disabled
 
     function cycle-sort(col: int, default-desc: bool) {
         if root.sort-column != col || root.sort-dir == 0 {
@@ -184,6 +186,46 @@ export component ServicesPage inherits Rectangle {
             }
 
             Rectangle { horizontal-stretch: 1; }
+
+            // Startup type selector for selected service
+            HorizontalLayout {
+                spacing: 3px;
+                height: 28px;
+                y: (parent.height - 28px) / 2;
+
+                FilterChip {
+                    label: "Auto";
+                    active: root.selected-name != "" && root.selected-startup == "Automatic";
+                    clicked => {
+                        if root.selected-name != "" {
+                            root.selected-startup = "Automatic";
+                            root.service-set-startup(root.selected-name, 0);
+                        }
+                    }
+                }
+                FilterChip {
+                    label: "Manual";
+                    active: root.selected-name != "" && root.selected-startup == "Manual";
+                    clicked => {
+                        if root.selected-name != "" {
+                            root.selected-startup = "Manual";
+                            root.service-set-startup(root.selected-name, 1);
+                        }
+                    }
+                }
+                FilterChip {
+                    label: "Disabled";
+                    active: root.selected-name != "" && root.selected-startup == "Disabled";
+                    clicked => {
+                        if root.selected-name != "" {
+                            root.selected-startup = "Disabled";
+                            root.service-set-startup(root.selected-name, 2);
+                        }
+                    }
+                }
+            }
+
+            Rectangle { width: 1px; height: 18px; y: (parent.height - self.height) / 2; background: Theme.divider; }
 
             ActionButton {
                 label: "Start";
@@ -378,6 +420,7 @@ export component ServicesPage inherits Rectangle {
                             clicked => {
                                 root.selected-name = row.name;
                                 root.selected-running = row.is-running;
+                                root.selected-startup = row.startup-type;
                             }
                         }
                     }

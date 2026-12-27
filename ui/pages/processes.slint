@@ -18,6 +18,8 @@ export struct ProcessRowData {
     cpu-high: bool,
     group-count: int,
     is-critical: bool,
+    is-group-child: bool,
+    is-expanded: bool,
 }
 
 component ContextMenuItem inherits Rectangle {
@@ -73,7 +75,9 @@ export component ProcessesPage inherits Rectangle {
     in-out property <string> selected-name: "";
     in-out property <string> selected-path: "";
     in-out property <bool> selected-efficiency: false;
+    in-out property <bool> selected-suspended: false;
     in-out property <int> selected-group-count: 1;
+    in-out property <bool> selected-is-expanded: false;
     in-out property <bool> selected-critical: false;
     in-out property <int> selected-priority: -1; // -1=Unknown, 0=Low..4=High
     in property <string> status-message: "";
@@ -81,6 +85,15 @@ export component ProcessesPage inherits Rectangle {
     in-out property <int> sort-column: 3; // -1=None, 0=Name,1=PID,2=Status,3=CPU,4=Memory,5=Disk,6=GPU
     in-out property <int> sort-dir: 2; // 0=Normal(no arrow), 1=Asc, 2=Desc
     in-out property <bool> group-by-app: false;
+    in-out property <bool> user-paused: false;
+    in-out property <bool> ctrl-paused: false;
+    in property <bool> picking-window: false;
+
+    // Inline CPU affinity editor state
+    in-out property <bool> affinity-open: false;
+    in-out property <int> affinity-pid: -1;
+    in-out property <string> affinity-name: "";
+    in-out property <[bool]> affinity-cores;
 
     // Search & focus tracking
     in-out property <string> search-text: "";
@@ -91,7 +104,7 @@ export component ProcessesPage inherits Rectangle {
     in-out property <string> run-command: "";
     in-out property <bool> run-elevated: false;
 
-    // Inline confirmation bar state (0=none, 1=end task critical, 2=end process tree)
+    // Inline confirmation bar state (0=none, 1=end task critical, 2=end process tree, 3=suspend critical)
     in-out property <int> confirm-mode: 0;
     in-out property <int> confirm-pid: -1;
     in-out property <string> confirm-name: "";
@@ -117,12 +130,22 @@ export component ProcessesPage inherits Rectangle {
         root.sort-changed(root.sort-column, root.sort-dir);
     }
     callback group-toggle(bool);
+    callback toggle-group-expand(string);
+    callback pause-changed(bool);
+    callback pick-window();
     callback end-task(int);
     callback end-task-tree(int);
     callback restart-task(int, string);
     callback toggle-efficiency-mode(int, bool);
+    callback toggle-suspend(int, bool);
     callback set-priority(int, int); // 0=Low..4=High
     pure callback query-priority(int) -> int;
+    callback open-affinity(int, string);
+    callback toggle-affinity-core(int);
+    callback select-all-affinity-cores();
+    callback apply-affinity(int);
+    callback copy-cmdline(int);
+    callback search-online(string);
     callback copy-text(string, string); // (text, label)
     callback open-location(string);
     callback run-new-task(string, bool);
@@ -133,7 +156,9 @@ export component ProcessesPage inherits Rectangle {
         root.selected-name = row.name;
         root.selected-path = row.exe-path;
         root.selected-efficiency = row.efficiency-mode;
+        root.selected-suspended = row.is-suspended;
         root.selected-group-count = row.group-count;
+        root.selected-is-expanded = row.is-expanded;
         root.selected-critical = row.is-critical;
         root.confirm-mode = 0;
     }
@@ -159,6 +184,49 @@ export component ProcessesPage inherits Rectangle {
         root.confirm-mode = 2;
         root.confirm-pid = root.selected-pid;
         root.confirm-name = root.selected-name;
+    }
+
+    function request-toggle-suspend() {
+        if root.selected-pid <= 4 || root.selected-group-count > 1 {
+            return;
+        }
+        if !root.selected-suspended && root.selected-critical {
+            root.confirm-mode = 3;
+            root.confirm-pid = root.selected-pid;
+            root.confirm-name = root.selected-name;
+        } else {
+            root.confirm-mode = 0;
+            root.toggle-suspend(root.selected-pid, !root.selected-suspended);
+        }
+    }
+
+    public function toggle-pause() {
+        root.user-paused = !root.user-paused;
+        root.pause-changed(root.user-paused || root.ctrl-paused);
+    }
+
+    public function set-ctrl-held(held: bool) {
+        if root.ctrl-paused != held {
+            root.ctrl-paused = held;
+            root.pause-changed(root.user-paused || root.ctrl-paused);
+        }
+    }
+
+    public function expand-or-collapse-selected(expand: bool) {
+        if root.group-by-app && root.selected-group-count > 1 && root.selected-name != "" {
+            if expand != root.selected-is-expanded {
+                root.selected-is-expanded = expand;
+                root.toggle-group-expand(root.selected-name);
+            }
+        }
+    }
+
+    public function select-row-index(idx: int) {
+        if idx >= 0 && idx < root.rows.length {
+            root.selected-row-index = idx;
+            root.select-row(root.rows[idx]);
+            root.scroll-row-into-view(idx);
+        }
     }
 
     function scroll-row-into-view(idx: int) {
@@ -222,6 +290,7 @@ export component ProcessesPage inherits Rectangle {
         root.ctx-open = false;
         root.show-run-bar = false;
         root.confirm-mode = 0;
+        root.affinity-open = false;
         if root.search-text != "" {
             root.search-text = "";
             root.search-changed("");
@@ -250,6 +319,66 @@ export component ProcessesPage inherits Rectangle {
                 text <=> root.search-text;
                 font-size: 12px;
                 edited(text) => { root.search-changed(text); }
+            }
+
+            // Pick window crosshair (find owning process of any window on screen)
+            Rectangle {
+                width: 34px;
+                height: 32px;
+                border-radius: 6px;
+                background: root.picking-window
+                    ? Theme.accent-subtle
+                    : (pick-touch.has-hover ? Theme.card-hover : Theme.card-bg);
+                border-width: 1px;
+                border-color: root.picking-window ? Theme.accent : Theme.card-border;
+                y: (parent.height - self.height) / 2;
+
+                Path {
+                    x: 8px;
+                    y: 7px;
+                    width: 18px;
+                    height: 18px;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 18;
+                    viewbox-height: 18;
+                    commands: "M 9 2 L 9 5 M 9 13 L 9 16 M 2 9 L 5 9 M 13 9 L 16 9 M 9 5.5 A 3.5 3.5 0 1 0 9 12.5 A 3.5 3.5 0 1 0 9 5.5";
+                    stroke: root.picking-window ? Theme.accent : Theme.text-primary;
+                    stroke-width: 1.4px;
+                }
+
+                pick-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.pick-window(); }
+                }
+            }
+
+            // Pause / freeze updates toggle (Space or hold Ctrl)
+            Rectangle {
+                width: 72px;
+                height: 32px;
+                border-radius: 6px;
+                background: (root.user-paused || root.ctrl-paused)
+                    ? Theme.accent-subtle
+                    : (pause-touch.has-hover ? Theme.card-hover : Theme.card-bg);
+                border-width: 1px;
+                border-color: (root.user-paused || root.ctrl-paused) ? Theme.accent : Theme.card-border;
+                y: (parent.height - self.height) / 2;
+
+                Text {
+                    text: (root.user-paused || root.ctrl-paused) ? "Paused" : "Pause";
+                    font-family: Theme.font-ui;
+                    font-size: 12px;
+                    font-weight: (root.user-paused || root.ctrl-paused) ? 600 : 400;
+                    color: (root.user-paused || root.ctrl-paused) ? Theme.accent : Theme.text-primary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                pause-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-pause(); }
+                }
             }
 
             // Group-by-app vs Flat toggle
@@ -447,7 +576,9 @@ export component ProcessesPage inherits Rectangle {
                     horizontal-stretch: 1;
                     text: root.confirm-mode == 1
                         ? "Warning: " + root.confirm-name + " (PID " + root.confirm-pid + ") is a critical Windows process. Ending it may crash Windows or sign you out."
-                        : "End process tree for " + root.confirm-name + " (PID " + root.confirm-pid + ") and all child processes?";
+                        : root.confirm-mode == 3
+                            ? "Warning: Suspending critical process " + root.confirm-name + " (PID " + root.confirm-pid + ") may freeze Windows."
+                            : "End process tree for " + root.confirm-name + " (PID " + root.confirm-pid + ") and all child processes?";
                     font-family: Theme.font-ui;
                     font-size: 12px;
                     color: Theme.text-primary;
@@ -456,14 +587,14 @@ export component ProcessesPage inherits Rectangle {
                 }
 
                 Rectangle {
-                    width: root.confirm-mode == 2 ? 76px : 74px;
+                    width: root.confirm-mode == 3 ? 80px : (root.confirm-mode == 2 ? 76px : 74px);
                     height: 28px;
                     border-radius: 5px;
                     background: confirm-btn.has-hover ? #e04334 : Theme.status-bad;
                     y: (parent.height - self.height) / 2;
 
                     Text {
-                        text: root.confirm-mode == 2 ? "End tree" : "End task";
+                        text: root.confirm-mode == 3 ? "Suspend" : (root.confirm-mode == 2 ? "End tree" : "End task");
                         font-family: Theme.font-ui;
                         font-size: 12px;
                         font-weight: 600;
@@ -480,6 +611,8 @@ export component ProcessesPage inherits Rectangle {
                             root.confirm-mode = 0;
                             if mode == 2 {
                                 root.end-task-tree(pid);
+                            } else if mode == 3 {
+                                root.toggle-suspend(pid, true);
                             } else {
                                 root.end-task(pid);
                             }
@@ -508,6 +641,128 @@ export component ProcessesPage inherits Rectangle {
                     TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.confirm-mode = 0; }
+                    }
+                }
+            }
+        }
+
+        // Inline CPU Affinity bar
+        if root.affinity-open : Rectangle {
+            border-radius: 6px;
+            background: Theme.card-bg;
+            border-width: 1px;
+            border-color: Theme.accent;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "CPU Affinity — " + root.affinity-name + " (PID " + root.affinity-pid + ")";
+                        font-family: Theme.font-ui;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Rectangle {
+                        width: 44px;
+                        height: 26px;
+                        border-radius: 5px;
+                        background: Theme.input-bg;
+                        border-width: 1px;
+                        border-color: Theme.card-border;
+                        Text {
+                            text: "All";
+                            font-family: Theme.font-ui;
+                            font-size: 12px;
+                            color: Theme.text-primary;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.select-all-affinity-cores(); }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 62px;
+                        height: 26px;
+                        border-radius: 5px;
+                        background: Theme.accent;
+                        Text {
+                            text: "Apply";
+                            font-family: Theme.font-ui;
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.on-accent;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                let pid = root.affinity-pid;
+                                root.affinity-open = false;
+                                root.apply-affinity(pid);
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 60px;
+                        height: 26px;
+                        border-radius: 5px;
+                        background: Theme.input-bg;
+                        border-width: 1px;
+                        border-color: Theme.card-border;
+                        Text {
+                            text: "Cancel";
+                            font-family: Theme.font-ui;
+                            font-size: 12px;
+                            color: Theme.text-secondary;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.affinity-open = false; }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    for enabled[core-idx] in root.affinity-cores : Rectangle {
+                        min-width: 24px;
+                        horizontal-stretch: 1;
+                        height: 24px;
+                        border-radius: 4px;
+                        background: enabled ? Theme.accent-subtle : Theme.input-bg;
+                        border-width: 1px;
+                        border-color: enabled ? Theme.accent : Theme.card-border;
+
+                        Text {
+                            text: core-idx;
+                            font-family: Theme.font-ui;
+                            font-size: 11px;
+                            font-weight: enabled ? 600 : 400;
+                            color: enabled ? Theme.accent : Theme.text-muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.toggle-affinity-core(core-idx); }
+                        }
                     }
                 }
             }
@@ -621,8 +876,8 @@ export component ProcessesPage inherits Rectangle {
                         height: 100%;
 
                     for row[row-idx] in root.rows : Rectangle {
-                        property <bool> is-selected: root.group-by-app
-                            ? (root.selected-name != "" && root.selected-name == row.name)
+                        property <bool> is-selected: (root.group-by-app && !row.is-group-child && row.group-count > 1)
+                            ? (root.selected-name != "" && root.selected-name == row.name && root.selected-group-count > 1)
                             : root.selected-pid == row.pid;
 
                         height: 29px;
@@ -642,13 +897,37 @@ export component ProcessesPage inherits Rectangle {
                         }
 
                         HorizontalLayout {
-                            padding-left: 12px;
+                            padding-left: row.is-group-child ? 30px : 12px;
                             padding-right: 20px;
                             spacing: 2px;
 
                             HorizontalLayout {
                                 horizontal-stretch: 1;
-                                spacing: 8px;
+                                spacing: 6px;
+
+                                if row.group-count > 1 : Rectangle {
+                                    width: 16px;
+                                    height: 20px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 4px;
+                                    background: chev-touch.has-hover ? Theme.nav-selected : transparent;
+
+                                    Text {
+                                        text: row.is-expanded ? "\u{E70D}" : "\u{E76C}";
+                                        font-family: Theme.font-icon;
+                                        font-size: 9px;
+                                        color: Theme.text-secondary;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+
+                                    chev-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.toggle-group-expand(row.name);
+                                        }
+                                    }
+                                }
 
                                 Rectangle {
                                     width: 16px;
@@ -899,6 +1178,22 @@ export component ProcessesPage inherits Rectangle {
                     root.toggle-efficiency-mode(root.selected-pid, !root.selected-efficiency);
                 }
             }
+            ContextMenuItem {
+                label: root.selected-suspended ? "Resume process" : "Suspend process";
+                enabled: root.selected-pid > 4 && root.selected-group-count <= 1;
+                clicked => {
+                    root.ctx-open = false;
+                    root.request-toggle-suspend();
+                }
+            }
+            ContextMenuItem {
+                label: "Set CPU affinity...";
+                enabled: root.selected-pid > 4 && root.selected-group-count <= 1;
+                clicked => {
+                    root.ctx-open = false;
+                    root.open-affinity(root.selected-pid, root.selected-name);
+                }
+            }
 
             Rectangle { height: 1px; background: Theme.divider; }
 
@@ -944,11 +1239,27 @@ export component ProcessesPage inherits Rectangle {
                 }
             }
             ContextMenuItem {
+                label: "Copy command line";
+                enabled: root.selected-pid > 4 && root.selected-group-count <= 1;
+                clicked => {
+                    root.ctx-open = false;
+                    root.copy-cmdline(root.selected-pid);
+                }
+            }
+            ContextMenuItem {
                 label: root.selected-group-count > 1 ? "Copy PID (group)" : "Copy PID (" + root.selected-pid + ")";
                 enabled: root.selected-group-count <= 1;
                 clicked => {
                     root.ctx-open = false;
                     root.copy-text(root.selected-pid + "", "Copied PID");
+                }
+            }
+            ContextMenuItem {
+                label: "Search online";
+                enabled: root.selected-name != "";
+                clicked => {
+                    root.ctx-open = false;
+                    root.search-online(root.selected-name);
                 }
             }
         }

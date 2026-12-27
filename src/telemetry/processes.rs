@@ -108,6 +108,8 @@ pub struct ProcessEntry {
     pub icon_key: String,
     pub icon: Option<Arc<RawIcon>>,
     pub group_count: usize,
+    pub is_group_child: bool,
+    pub is_expanded: bool,
 }
 
 pub struct ProcessCollector {
@@ -228,6 +230,8 @@ impl ProcessCollector {
                 icon_key,
                 icon,
                 group_count: 1,
+                is_group_child: false,
+                is_expanded: false,
             });
         }
 
@@ -295,73 +299,134 @@ pub fn filter_and_sort(
     group_apps: bool,
     max_rows: usize,
 ) -> Vec<ProcessEntry> {
-    let source = if group_apps {
-        group_by_app(rows)
-    } else {
-        rows.to_vec()
+    filter_and_sort_with_expanded(
+        rows,
+        query,
+        sort_col,
+        sort_desc,
+        group_apps,
+        &HashSet::new(),
+        max_rows,
+    )
+}
+
+pub fn filter_and_sort_with_expanded(
+    rows: &[ProcessEntry],
+    query: &str,
+    sort_col: Option<ProcessSortColumn>,
+    sort_desc: bool,
+    group_apps: bool,
+    expanded_groups: &HashSet<String>,
+    max_rows: usize,
+) -> Vec<ProcessEntry> {
+    let q = query.trim().to_ascii_lowercase();
+    let matches_query = |r: &ProcessEntry| -> bool {
+        if q.is_empty() {
+            true
+        } else {
+            r.name.to_ascii_lowercase().contains(&q)
+                || r.pid.to_string().contains(&q)
+                || r.status.to_ascii_lowercase().contains(&q)
+                || r.exe_path.to_ascii_lowercase().contains(&q)
+        }
     };
 
-    let q = query.trim().to_ascii_lowercase();
-    let mut out: Vec<ProcessEntry> = source
-        .into_iter()
-        .filter(|r| {
-            if q.is_empty() {
-                true
+    let sort_list = |list: &mut Vec<ProcessEntry>| {
+        list.sort_by(|a, b| {
+            let Some(col) = sort_col else {
+                return a
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+                    .then_with(|| a.pid.cmp(&b.pid));
+            };
+            let ord = match col {
+                ProcessSortColumn::Name => a
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+                    .then_with(|| a.pid.cmp(&b.pid)),
+                ProcessSortColumn::Pid => a.pid.cmp(&b.pid),
+                ProcessSortColumn::Status => process_status_rank(a)
+                    .cmp(&process_status_rank(b))
+                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+                ProcessSortColumn::Cpu => a
+                    .cpu_pct
+                    .partial_cmp(&b.cpu_pct)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.memory_bytes.cmp(&b.memory_bytes)),
+                ProcessSortColumn::Memory => a
+                    .memory_bytes
+                    .cmp(&b.memory_bytes)
+                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+                ProcessSortColumn::Disk => a
+                    .disk_bps
+                    .cmp(&b.disk_bps)
+                    .then_with(|| a.memory_bytes.cmp(&b.memory_bytes)),
+                ProcessSortColumn::Gpu => a
+                    .gpu_pct
+                    .partial_cmp(&b.gpu_pct)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.memory_bytes.cmp(&b.memory_bytes)),
+            };
+            if sort_desc {
+                ord.reverse()
             } else {
-                r.name.to_ascii_lowercase().contains(&q)
-                    || r.pid.to_string().contains(&q)
-                    || r.status.to_ascii_lowercase().contains(&q)
-                    || r.exe_path.to_ascii_lowercase().contains(&q)
+                ord
             }
-        })
-        .collect();
+        });
+    };
 
-    out.sort_by(|a, b| {
-        let Some(col) = sort_col else {
-            return a
-                .name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then_with(|| a.pid.cmp(&b.pid));
-        };
-        let ord = match col {
-            ProcessSortColumn::Name => a
-                .name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then_with(|| a.pid.cmp(&b.pid)),
-            ProcessSortColumn::Pid => a.pid.cmp(&b.pid),
-            ProcessSortColumn::Status => process_status_rank(a)
-                .cmp(&process_status_rank(b))
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
-            ProcessSortColumn::Cpu => a
-                .cpu_pct
-                .partial_cmp(&b.cpu_pct)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.memory_bytes.cmp(&b.memory_bytes)),
-            ProcessSortColumn::Memory => a
-                .memory_bytes
-                .cmp(&b.memory_bytes)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
-            ProcessSortColumn::Disk => a
-                .disk_bps
-                .cmp(&b.disk_bps)
-                .then_with(|| a.memory_bytes.cmp(&b.memory_bytes)),
-            ProcessSortColumn::Gpu => a
-                .gpu_pct
-                .partial_cmp(&b.gpu_pct)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.memory_bytes.cmp(&b.memory_bytes)),
-        };
-        if sort_desc {
-            ord.reverse()
-        } else {
-            ord
+    if !group_apps {
+        let mut out: Vec<ProcessEntry> = rows
+            .iter()
+            .filter(|r| matches_query(r))
+            .cloned()
+            .collect();
+        sort_list(&mut out);
+        if out.len() > max_rows {
+            out.truncate(max_rows);
         }
-    });
+        return out;
+    }
 
-    if out.len() > max_rows {
-        out.truncate(max_rows);
+    let mut grouped: Vec<ProcessEntry> = group_by_app(rows)
+        .into_iter()
+        .filter(|r| matches_query(r))
+        .collect();
+    sort_list(&mut grouped);
+
+    let mut out = Vec::with_capacity(grouped.len().min(max_rows));
+    for mut parent in grouped {
+        if out.len() >= max_rows {
+            break;
+        }
+        let key = parent.name.to_ascii_lowercase();
+        let expand = parent.group_count > 1 && expanded_groups.contains(&key);
+        parent.is_expanded = expand;
+        parent.is_group_child = false;
+        out.push(parent);
+
+        if expand {
+            let mut children: Vec<ProcessEntry> = rows
+                .iter()
+                .filter(|r| r.name.to_ascii_lowercase() == key)
+                .cloned()
+                .map(|mut c| {
+                    c.is_group_child = true;
+                    c.is_expanded = false;
+                    c.group_count = 1;
+                    c
+                })
+                .collect();
+            sort_list(&mut children);
+            for child in children {
+                if out.len() >= max_rows {
+                    break;
+                }
+                out.push(child);
+            }
+        }
     }
     out
 }
@@ -929,6 +994,326 @@ pub fn open_file_location(path: &str) -> Result<(), String> {
         .map_err(|e| format!("Failed to launch Explorer: {e}"))
 }
 
+/// Suspends or resumes all threads of a process via `ntdll!NtSuspendProcess` / `NtResumeProcess`.
+pub fn set_process_suspended(pid: u32, suspend: bool) -> Result<(), String> {
+    if pid <= 4 {
+        return Err("Cannot suspend or resume a critical system process.".into());
+    }
+    #[cfg(windows)]
+    {
+        use windows::core::{s, w};
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE};
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
+
+        unsafe {
+            let ntdll = GetModuleHandleW(w!("ntdll.dll"))
+                .map_err(|_| "Failed to access ntdll.dll.".to_string())?;
+            let proc_name = if suspend {
+                s!("NtSuspendProcess")
+            } else {
+                s!("NtResumeProcess")
+            };
+            let addr = GetProcAddress(ntdll, proc_name)
+                .ok_or_else(|| "Process suspend/resume API unavailable.".to_string())?;
+            let nt_fn: extern "system" fn(HANDLE) -> i32 = std::mem::transmute(addr);
+
+            let handle = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid).map_err(|_| {
+                if GetLastError() == ERROR_ACCESS_DENIED {
+                    "Access denied. Run RustManager elevated to suspend/resume this process."
+                        .to_string()
+                } else {
+                    format!("Could not open process (PID {pid}).")
+                }
+            })?;
+            let status = nt_fn(handle);
+            let _ = CloseHandle(handle);
+            if status >= 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Failed to {} PID {pid} (NTSTATUS 0x{:08X}).",
+                    if suspend { "suspend" } else { "resume" },
+                    status as u32
+                ))
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = suspend;
+        Err("Process suspend/resume is Windows-only.".into())
+    }
+}
+
+/// Queries the full command line of a process on demand via `NtQueryInformationProcess(ProcessCommandLineInformation)`.
+pub fn get_process_command_line(pid: u32) -> Result<String, String> {
+    if pid <= 4 {
+        return Err("Command line unavailable for system process.".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use windows::core::{s, w};
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE};
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+        const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+        const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
+        const STATUS_BUFFER_TOO_SMALL: i32 = -1073741789; // 0xC0000023
+
+        #[repr(C)]
+        struct UnicodeString {
+            length: u16,
+            max_length: u16,
+            buffer: *const u16,
+        }
+
+        unsafe {
+            let ntdll = GetModuleHandleW(w!("ntdll.dll"))
+                .map_err(|_| "Failed to access ntdll.dll.".to_string())?;
+            let addr = GetProcAddress(ntdll, s!("NtQueryInformationProcess"))
+                .ok_or_else(|| "NtQueryInformationProcess unavailable.".to_string())?;
+            let nt_query: extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32 =
+                std::mem::transmute(addr);
+
+            let handle =
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(|_| {
+                    if GetLastError() == ERROR_ACCESS_DENIED {
+                        "Access denied. Run RustManager elevated to read command line.".to_string()
+                    } else {
+                        format!("Could not open process (PID {pid}).")
+                    }
+                })?;
+
+            let mut buf = vec![0u8; 4096];
+            let mut needed = 0u32;
+            let mut status = nt_query(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+                &mut needed,
+            );
+            if (status == STATUS_INFO_LENGTH_MISMATCH || status == STATUS_BUFFER_TOO_SMALL)
+                && needed as usize > buf.len()
+                && needed <= 1024 * 1024
+            {
+                buf.resize(needed as usize, 0);
+                status = nt_query(
+                    handle,
+                    PROCESS_COMMAND_LINE_INFORMATION,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len() as u32,
+                    &mut needed,
+                );
+            }
+            let _ = CloseHandle(handle);
+
+            if status < 0 || buf.len() < std::mem::size_of::<UnicodeString>() {
+                return Err(format!("Command line unavailable for PID {pid}."));
+            }
+            let us = &*(buf.as_ptr() as *const UnicodeString);
+            if us.length == 0 || us.buffer.is_null() {
+                return Err(format!("Command line is empty for PID {pid}."));
+            }
+            let slice = std::slice::from_raw_parts(us.buffer, (us.length / 2) as usize);
+            let cmd = String::from_utf16_lossy(slice).trim().to_string();
+            if cmd.is_empty() {
+                Err(format!("Command line is empty for PID {pid}."))
+            } else {
+                Ok(cmd)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Command line query is Windows-only.".into())
+    }
+}
+
+/// Returns `(process_affinity_mask, system_affinity_mask)` for a process.
+pub fn get_process_affinity(pid: u32) -> Result<(u64, u64), String> {
+    if pid <= 4 {
+        return Err("Cannot inspect affinity of critical system process.".into());
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+        use windows::Win32::System::Threading::{
+            GetProcessAffinityMask, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        unsafe {
+            let handle =
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(|_| {
+                    if GetLastError() == ERROR_ACCESS_DENIED {
+                        "Access denied reading CPU affinity.".to_string()
+                    } else {
+                        format!("Could not open process (PID {pid}).")
+                    }
+                })?;
+            let mut proc_mask = 0usize;
+            let mut sys_mask = 0usize;
+            let res = GetProcessAffinityMask(handle, &mut proc_mask, &mut sys_mask);
+            let _ = CloseHandle(handle);
+            res.map(|()| (proc_mask as u64, sys_mask as u64))
+                .map_err(|_| format!("Failed to read CPU affinity for PID {pid}."))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err("CPU affinity is Windows-only.".into())
+    }
+}
+
+/// Updates a process's CPU affinity bitmask.
+pub fn set_process_affinity(pid: u32, mask: u64) -> Result<(), String> {
+    if pid <= 4 {
+        return Err("Cannot change affinity of critical system process.".into());
+    }
+    if mask == 0 {
+        return Err("At least one CPU core must remain selected.".into());
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+        use windows::Win32::System::Threading::{
+            OpenProcess, SetProcessAffinityMask, PROCESS_SET_INFORMATION,
+        };
+
+        unsafe {
+            let handle = OpenProcess(PROCESS_SET_INFORMATION, false, pid).map_err(|_| {
+                if GetLastError() == ERROR_ACCESS_DENIED {
+                    "Access denied. Run RustManager elevated to change CPU affinity.".to_string()
+                } else {
+                    format!("Could not open process (PID {pid}).")
+                }
+            })?;
+            let res = SetProcessAffinityMask(handle, mask as usize);
+            let _ = CloseHandle(handle);
+            res.map_err(|_| format!("Failed to apply CPU affinity for PID {pid}."))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = mask;
+        Err("CPU affinity is Windows-only.".into())
+    }
+}
+
+pub fn encode_search_url(process_name: &str) -> String {
+    let mut encoded = String::with_capacity(process_name.len() + 20);
+    for b in process_name.trim().bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                encoded.push(b as char);
+            }
+            b' ' => encoded.push('+'),
+            other => {
+                use std::fmt::Write;
+                let _ = write!(encoded, "%{other:02X}");
+            }
+        }
+    }
+    format!("https://www.google.com/search?q={encoded}+windows+process")
+}
+
+/// Opens the default browser to search for a process name online.
+pub fn search_process_online(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("No process selected.".into());
+    }
+    let url = encode_search_url(name);
+    #[cfg(windows)]
+    {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let url_w: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let res = ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(url_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+            if (res.0 as isize) > 32 {
+                Ok(())
+            } else {
+                Err("Could not open browser for search.".into())
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err("Search online is Windows-only.".into())
+    }
+}
+
+/// Waits for the user to click any other window on screen (or press Esc to cancel)
+/// and returns that window's owning process ID.
+pub fn pick_window_pid(own_pid: u32) -> Result<u32, String> {
+    #[cfg(windows)]
+    {
+        use std::time::{Duration, Instant};
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetCursorPos, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
+        };
+
+        let start = Instant::now();
+        // Wait for the click that triggered the picker button to be released.
+        while start.elapsed() < Duration::from_secs(3) {
+            let down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+            if !down {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let mut prev_down = false;
+        while start.elapsed() < Duration::from_secs(20) {
+            let esc = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
+            if esc {
+                return Err("Window picker cancelled.".into());
+            }
+            let down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+            if down && !prev_down {
+                let mut pt = POINT::default();
+                if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                    let hwnd = unsafe { WindowFromPoint(pt) };
+                    if !hwnd.0.is_null() {
+                        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+                        let target = if root.0.is_null() { hwnd } else { root };
+                        let mut pid = 0u32;
+                        unsafe {
+                            GetWindowThreadProcessId(target, Some(&mut pid));
+                        }
+                        if pid > 0 && pid != own_pid {
+                            return Ok(pid);
+                        }
+                    }
+                }
+            }
+            prev_down = down;
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Err("Window picker timed out.".into())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = own_pid;
+        Err("Window picker is Windows-only.".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -949,6 +1334,8 @@ mod tests {
             exe_path,
             icon: None,
             group_count: 1,
+            is_group_child: false,
+            is_expanded: false,
         }
     }
 
@@ -1021,6 +1408,47 @@ mod tests {
         assert!(is_critical_process(1100, "svchost.exe"));
         assert!(!is_critical_process(2400, "notepad.exe"));
         assert!(!is_critical_process(5500, "chrome.exe"));
+    }
+
+    #[test]
+    fn expands_selected_process_groups_inline() {
+        let list = vec![
+            sample(10, "chrome.exe", 5.0, 400, 1.0),
+            sample(11, "chrome.exe", 12.0, 900, 2.0),
+            sample(25, "code.exe", 2.0, 500, 0.0),
+        ];
+        let mut expanded = HashSet::new();
+        expanded.insert("chrome.exe".to_string());
+
+        let rows = filter_and_sort_with_expanded(
+            &list,
+            "",
+            Some(ProcessSortColumn::Cpu),
+            true,
+            true,
+            &expanded,
+            20,
+        );
+        // chrome parent + 2 children + code parent = 4 rows
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].name, "chrome.exe");
+        assert!(rows[0].is_expanded);
+        assert!(!rows[0].is_group_child);
+        assert_eq!(rows[0].group_count, 2);
+        assert!(rows[1].is_group_child);
+        assert_eq!(rows[1].pid, 11);
+        assert!(rows[2].is_group_child);
+        assert_eq!(rows[2].pid, 10);
+        assert_eq!(rows[3].name, "code.exe");
+        assert!(!rows[3].is_group_child);
+    }
+
+    #[test]
+    fn encodes_process_search_url_safely() {
+        assert_eq!(
+            encode_search_url("my app.exe"),
+            "https://www.google.com/search?q=my+app.exe+windows+process"
+        );
     }
 
     #[test]

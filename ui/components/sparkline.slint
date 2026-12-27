@@ -10,8 +10,10 @@ export component Sparkline inherits Rectangle {
     in property <string> max-label: "100%";
     in property <string> min-label: "0%";
     in property <string> span-label: "60 seconds";
+    in property <string> hover-label: "";
 
     callback viewport-resized(float, float);
+    callback hover-changed(float); // normalized 0.0..1.0, or -1.0 when exited
 
     init => {
         if self.width > 10px && self.height > 10px {
@@ -152,5 +154,54 @@ export component Sparkline inherits Rectangle {
         font-family: Theme.font-ui;
         font-size: 10px;
         color: Theme.text-muted;
+    }
+
+    // Subtle vertical hover scrub hairline + floating value pill
+    if hover-touch.has-hover && root.hover-label != "" : Rectangle {
+        x: max(1px, min(parent.width - 2px, hover-touch.mouse-x));
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: root.stroke-color.with-alpha(0.55);
+    }
+
+    if hover-touch.has-hover && root.hover-label != "" : Rectangle {
+        x: 8px;
+        y: 6px;
+        height: 22px;
+        border-radius: 5px;
+        background: Theme.is-dark ? #1c1c1ce6 : #ffffffea;
+        border-width: 1px;
+        border-color: Theme.card-border;
+
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            Text {
+                text: root.hover-label;
+                font-family: Theme.font-ui;
+                font-size: 11px;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    hover-touch := TouchArea {
+        width: 100%;
+        height: 100%;
+        moved => {
+            if self.width > 1px {
+                root.hover-changed(max(0.0, min(1.0, self.mouse-x / self.width)));
+            }
+        }
+        changed has-hover => {
+            if self.has-hover && self.width > 1px {
+                root.hover-changed(max(0.0, min(1.0, self.mouse-x / self.width)));
+            } else {
+                root.hover-changed(-1.0);
+            }
+        }
     }
 }

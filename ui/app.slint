@@ -10,7 +10,7 @@ export { Theme, ProcessRowData, PerfData, StartupRowData, ServiceRowData }
 
 export component AppWindow inherits Window {
     in property <string> app-name: "RustManager";
-    in property <string> app-version: "0.3.3";
+    in property <string> app-version: "0.4.0";
     in-out property <int> active-tab: 0;
     in property <bool> is-elevated: false;
     in-out property <bool> nav-collapsed: false;
@@ -31,14 +31,21 @@ export component AppWindow inherits Window {
     // Slim bottom status bar
     in property <string> bar-cpu: "—";
     in property <string> bar-cpu-temp: "—";
+    in property <int> bar-cpu-temp-level: 0;
     in property <string> bar-ram: "—";
     in property <string> bar-gpu: "—";
     in property <string> bar-gpu-temp: "—";
+    in property <int> bar-gpu-temp-level: 0;
 
     // Processes state
     in property <[ProcessRowData]> process-rows;
     in property <int> process-total-count: 0;
     in-out property <bool> process-grouped: false;
+    in-out property <bool> process-picking-window: false;
+    in-out property <bool> process-affinity-open: false;
+    in-out property <int> process-affinity-pid: -1;
+    in-out property <string> process-affinity-name: "";
+    in-out property <[bool]> process-affinity-cores;
     in-out property <string> process-status: "";
     in-out property <bool> process-status-error: false;
 
@@ -85,18 +92,29 @@ export component AppWindow inherits Window {
     callback process-search-changed(string);
     callback process-sort-changed(int, int);
     callback process-group-changed(bool);
+    callback process-toggle-group-expand(string);
+    callback process-pause-changed(bool);
+    callback process-pick-window();
     callback process-end-task(int);
     callback process-end-tree(int);
     callback process-restart(int, string);
     callback process-toggle-efficiency-mode(int, bool);
+    callback process-toggle-suspend(int, bool);
     callback process-set-priority(int, int);
     pure callback process-query-priority(int) -> int;
+    callback process-open-affinity(int, string);
+    callback process-toggle-affinity-core(int);
+    callback process-select-all-affinity-cores();
+    callback process-apply-affinity(int);
+    callback process-copy-cmdline(int);
+    callback process-search-online(string);
     callback process-copy-text(string, string);
     callback process-open-location(string);
     callback process-run-task(string, bool);
     callback force-refresh();
 
     callback perf-chart-resized(float, float);
+    pure callback perf-query-hover(int, float) -> string;
 
     callback startup-search-changed(string);
     callback startup-state-filter-changed(int);
@@ -110,6 +128,7 @@ export component AppWindow inherits Window {
     callback services-sort-changed(int, int);
     callback services-refresh();
     callback service-action(string, int);
+    callback service-set-startup(string, int);
 
     callback toggle-start-minimized(bool);
     callback toggle-ctrl-shift-esc-hook(bool);
@@ -130,11 +149,25 @@ export component AppWindow inherits Window {
     always-on-top: root.pin-on-top;
     background: transparent;
 
+    public function select-process-row(idx: int) {
+        proc-page.select-row-index(idx);
+    }
+
     root-focus := FocusScope {
         width: 100%;
         height: 100%;
 
+        key-released(ev) => {
+            if root.active-tab == 0 && !ev.modifiers.control {
+                proc-page.set-ctrl-held(false);
+            }
+            reject
+        }
+
         key-pressed(ev) => {
+            if root.active-tab == 0 && ev.modifiers.control && ev.text == "" {
+                proc-page.set-ctrl-held(true);
+            }
             if ev.modifiers.control && (ev.text == "f" || ev.text == "F") {
                 if root.active-tab == 0 {
                     proc-page.focus-search();
@@ -187,6 +220,15 @@ export component AppWindow inherits Window {
                     return accept;
                 } else if ev.text == Key.Menu || (ev.modifiers.shift && ev.text == Key.F10) {
                     proc-page.open-context-menu-for-selected();
+                    return accept;
+                } else if ev.text == " " {
+                    proc-page.toggle-pause();
+                    return accept;
+                } else if ev.text == Key.RightArrow {
+                    proc-page.expand-or-collapse-selected(true);
+                    return accept;
+                } else if ev.text == Key.LeftArrow {
+                    proc-page.expand-or-collapse-selected(false);
                     return accept;
                 }
             }
@@ -322,17 +364,32 @@ export component AppWindow inherits Window {
                                         rows: root.process-rows;
                                         total-count: root.process-total-count;
                                         group-by-app <=> root.process-grouped;
+                                        picking-window: root.process-picking-window;
+                                        affinity-open <=> root.process-affinity-open;
+                                        affinity-pid <=> root.process-affinity-pid;
+                                        affinity-name <=> root.process-affinity-name;
+                                        affinity-cores <=> root.process-affinity-cores;
                                         status-message: root.process-status;
                                         status-is-error: root.process-status-error;
                                         search-changed(q) => { root.process-search-changed(q); }
                                         sort-changed(col, dir) => { root.process-sort-changed(col, dir); }
                                         group-toggle(g) => { root.process-group-changed(g); }
+                                        toggle-group-expand(name) => { root.process-toggle-group-expand(name); }
+                                        pause-changed(p) => { root.process-pause-changed(p); }
+                                        pick-window() => { root.process-pick-window(); }
                                         end-task(pid) => { root.process-end-task(pid); }
                                         end-task-tree(pid) => { root.process-end-tree(pid); }
                                         restart-task(pid, path) => { root.process-restart(pid, path); }
                                         toggle-efficiency-mode(pid, enable) => { root.process-toggle-efficiency-mode(pid, enable); }
+                                        toggle-suspend(pid, susp) => { root.process-toggle-suspend(pid, susp); }
                                         set-priority(pid, p) => { root.process-set-priority(pid, p); }
                                         query-priority(pid) => { root.process-query-priority(pid) }
+                                        open-affinity(pid, name) => { root.process-open-affinity(pid, name); }
+                                        toggle-affinity-core(c) => { root.process-toggle-affinity-core(c); }
+                                        select-all-affinity-cores() => { root.process-select-all-affinity-cores(); }
+                                        apply-affinity(pid) => { root.process-apply-affinity(pid); }
+                                        copy-cmdline(pid) => { root.process-copy-cmdline(pid); }
+                                        search-online(name) => { root.process-search-online(name); }
                                         copy-text(txt, lbl) => { root.process-copy-text(txt, lbl); }
                                         open-location(path) => { root.process-open-location(path); }
                                         run-new-task(cmd, elev) => { root.process-run-task(cmd, elev); }
@@ -344,6 +401,7 @@ export component AppWindow inherits Window {
                                         height: 100%;
                                         data: root.perf-data;
                                         chart-resized(w, h) => { root.perf-chart-resized(w, h); }
+                                        query-hover-sample(dev, x) => { root.perf-query-hover(dev, x) }
                                     }
 
                                     startup-page := StartupPage {
@@ -375,6 +433,7 @@ export component AppWindow inherits Window {
                                         sort-changed(col, dir) => { root.services-sort-changed(col, dir); }
                                         refresh-clicked => { root.services-refresh(); }
                                         service-action(name, action) => { root.service-action(name, action); }
+                                        service-set-startup(name, st) => { root.service-set-startup(name, st); }
                                     }
 
                                     if root.active-tab == 4 : SettingsPage {
@@ -450,10 +509,26 @@ export component AppWindow inherits Window {
                         alignment: start;
 
                         Text { text: "CPU " + root.bar-cpu; font-family: Theme.font-ui; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; overflow: elide; }
-                        Text { text: root.bar-cpu-temp; font-family: Theme.font-ui; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
+                        Text {
+                            text: root.bar-cpu-temp;
+                            font-family: Theme.font-ui;
+                            font-size: 11px;
+                            font-weight: root.bar-cpu-temp-level > 0 ? 600 : 400;
+                            color: root.bar-cpu-temp-level == 2 ? Theme.status-bad : (root.bar-cpu-temp-level == 1 ? Theme.status-warn : Theme.text-muted);
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
                         Text { text: "RAM " + root.bar-ram; font-family: Theme.font-ui; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; overflow: elide; }
                         Text { text: "GPU " + root.bar-gpu; font-family: Theme.font-ui; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; overflow: elide; }
-                        Text { text: root.bar-gpu-temp; font-family: Theme.font-ui; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
+                        Text {
+                            text: root.bar-gpu-temp;
+                            font-family: Theme.font-ui;
+                            font-size: 11px;
+                            font-weight: root.bar-gpu-temp-level > 0 ? 600 : 400;
+                            color: root.bar-gpu-temp-level == 2 ? Theme.status-bad : (root.bar-gpu-temp-level == 1 ? Theme.status-warn : Theme.text-muted);
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
 
                         Rectangle { horizontal-stretch: 1; }
 

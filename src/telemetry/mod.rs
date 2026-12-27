@@ -3,13 +3,14 @@ pub mod sensors;
 pub mod services;
 pub mod startup;
 
+use std::collections::HashSet;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::config::ActiveTab;
 use crate::telemetry::processes::{
-    filter_and_sort, ProcessCollector, ProcessEntry, ProcessSortColumn,
+    filter_and_sort_with_expanded, ProcessCollector, ProcessEntry, ProcessSortColumn,
 };
 use crate::telemetry::sensors::{PerfSnapshot, SensorCollector};
 
@@ -20,11 +21,13 @@ pub enum WorkerCommand {
     SetVisible(bool),
     SetActiveTab(ActiveTab),
     SetInterval(Duration),
+    SetPaused(bool),
     SetProcessFilter {
         query: String,
         sort_col: Option<ProcessSortColumn>,
         sort_desc: bool,
         group_apps: bool,
+        expanded_groups: HashSet<String>,
     },
     RefreshOnce,
     Shutdown,
@@ -95,6 +98,8 @@ impl TelemetryWorker {
                 let mut sort_col: Option<ProcessSortColumn> = Some(ProcessSortColumn::Cpu);
                 let mut sort_desc = true;
                 let mut group_apps = initial_group_apps;
+                let mut expanded_groups: HashSet<String> = HashSet::new();
+                let mut paused = false;
                 let mut last_summary = StatusBarSummary::default();
 
                 // Prime initial sample immediately if starting visible.
@@ -105,12 +110,13 @@ impl TelemetryWorker {
                         ActiveTab::Processes => {
                             cached_procs = proc_collector
                                 .refresh(&mut sys, &sensor_collector.last_gpu_by_pid);
-                            let filtered = filter_and_sort(
+                            let filtered = filter_and_sort_with_expanded(
                                 &cached_procs,
                                 &filter_query,
                                 sort_col,
                                 sort_desc,
                                 group_apps,
+                                &expanded_groups,
                                 MAX_PROCESS_ROWS,
                             );
                             on_snapshot(TelemetrySnapshot {
@@ -134,7 +140,8 @@ impl TelemetryWorker {
 
                 loop {
                     let should_poll = visible
-                        && matches!(active_tab, ActiveTab::Processes | ActiveTab::Performance);
+                        && ((active_tab == ActiveTab::Processes && !paused)
+                            || active_tab == ActiveTab::Performance);
 
                     let msg = if should_poll {
                         match rx.recv_timeout(interval) {
@@ -167,16 +174,24 @@ impl TelemetryWorker {
                                 interval = d.max(Duration::from_millis(500));
                                 continue;
                             }
+                            WorkerCommand::SetPaused(p) => {
+                                paused = p;
+                                if paused {
+                                    continue;
+                                }
+                            }
                             WorkerCommand::SetProcessFilter {
                                 query,
                                 sort_col: sc,
                                 sort_desc: sd,
                                 group_apps: ga,
+                                expanded_groups: eg,
                             } => {
                                 filter_query = query;
                                 sort_col = sc;
                                 sort_desc = sd;
                                 group_apps = ga;
+                                expanded_groups = eg;
                                 filter_only_update = true;
                             }
                             WorkerCommand::RefreshOnce => {}
@@ -189,12 +204,13 @@ impl TelemetryWorker {
                     }
 
                     if filter_only_update && !cached_procs.is_empty() {
-                        let filtered = filter_and_sort(
+                        let filtered = filter_and_sort_with_expanded(
                             &cached_procs,
                             &filter_query,
                             sort_col,
                             sort_desc,
                             group_apps,
+                            &expanded_groups,
                             MAX_PROCESS_ROWS,
                         );
                         on_snapshot(TelemetrySnapshot {
@@ -212,12 +228,13 @@ impl TelemetryWorker {
                             last_summary = summary_from_perf(&perf);
                             cached_procs = proc_collector
                                 .refresh(&mut sys, &sensor_collector.last_gpu_by_pid);
-                            let filtered = filter_and_sort(
+                            let filtered = filter_and_sort_with_expanded(
                                 &cached_procs,
                                 &filter_query,
                                 sort_col,
                                 sort_desc,
                                 group_apps,
+                                &expanded_groups,
                                 MAX_PROCESS_ROWS,
                             );
                             on_snapshot(TelemetrySnapshot {
