@@ -67,7 +67,7 @@ component FilterChip inherits Rectangle {
         Text {
             text: root.label;
             font-family: Theme.font-ui;
-            font-size: 11.5px;
+            font-size: 12px;
             font-weight: root.active ? 600 : 400;
             color: root.active ? Theme.on-accent : Theme.text-secondary;
             vertical-alignment: center;
@@ -218,7 +218,7 @@ export component ServicesPage inherits Rectangle {
                 Text {
                     text: root.status-message;
                     font-family: Theme.font-ui;
-                    font-size: 11.5px;
+                    font-size: 12px;
                     color: root.status-is-error ? Theme.status-bad : Theme.text-primary;
                     vertical-alignment: center;
                     overflow: elide;
@@ -280,8 +280,13 @@ export component ServicesPage inherits Rectangle {
                     background: Theme.divider;
                 }
 
-                ListView {
+                Rectangle {
                     vertical-stretch: 1;
+                    background: transparent;
+
+                    ListView {
+                        width: 100%;
+                        height: 100%;
 
                     for row in root.rows : Rectangle {
                         height: 30px;
@@ -323,7 +328,7 @@ export component ServicesPage inherits Rectangle {
                                     horizontal-stretch: 1;
                                     text: row.display-name;
                                     font-family: Theme.font-ui;
-                                    font-size: 12.5px;
+                                    font-size: 12px;
                                     color: Theme.text-primary;
                                     overflow: elide;
                                     vertical-alignment: center;
@@ -333,7 +338,7 @@ export component ServicesPage inherits Rectangle {
                                 width: 142px;
                                 text: row.name;
                                 font-family: Theme.font-ui;
-                                font-size: 11.5px;
+                                font-size: 12px;
                                 color: Theme.text-muted;
                                 overflow: elide;
                                 vertical-alignment: center;
@@ -342,7 +347,7 @@ export component ServicesPage inherits Rectangle {
                                 width: 82px;
                                 text: row.status;
                                 font-family: Theme.font-ui;
-                                font-size: 11.5px;
+                                font-size: 12px;
                                 font-weight: row.is-running ? 600 : 400;
                                 color: row.is-running ? Theme.status-good : Theme.text-muted;
                                 vertical-alignment: center;
@@ -352,7 +357,7 @@ export component ServicesPage inherits Rectangle {
                                 width: 86px;
                                 text: row.startup-type;
                                 font-family: Theme.font-ui;
-                                font-size: 11.5px;
+                                font-size: 12px;
                                 color: Theme.text-secondary;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -361,7 +366,7 @@ export component ServicesPage inherits Rectangle {
                                 width: 60px;
                                 text: row.pid-text;
                                 font-family: Theme.font-ui;
-                                font-size: 11.5px;
+                                font-size: 12px;
                                 color: Theme.text-muted;
                                 horizontal-alignment: right;
                                 vertical-alignment: center;
@@ -375,6 +380,24 @@ export component ServicesPage inherits Rectangle {
                                 root.selected-running = row.is-running;
                             }
                         }
+                    }
+                    }
+
+                    if root.rows.length == 0 : Text {
+                        width: 100%;
+                        height: 100%;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        font-family: Theme.font-ui;
+                        font-size: 12px;
+                        color: Theme.text-muted;
+                        text: root.search-text != ""
+                            ? "No services match \"" + root.search-text + "\""
+                            : root.state-filter == 1
+                                ? "No running services"
+                                : root.state-filter == 2
+                                    ? "No stopped services"
+                                    : "No services found";
                     }
                 }
             }

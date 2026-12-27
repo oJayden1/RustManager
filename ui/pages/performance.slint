@@ -128,7 +128,7 @@ component PerfSubItem inherits Rectangle {
             Text {
                 text: root.metric;
                 font-family: Theme.font-ui;
-                font-size: 12.5px;
+                font-size: 12px;
                 font-weight: 600;
                 color: root.active ? Theme.accent : Theme.text-secondary;
             }
@@ -174,7 +174,7 @@ component StatTile inherits FluentCard {
         Text {
             text: root.value;
             font-family: Theme.font-ui;
-            font-size: 15.5px;
+            font-size: 16px;
             font-weight: 600;
             color: Theme.text-primary;
             overflow: elide;
@@ -183,7 +183,7 @@ component StatTile inherits FluentCard {
         if root.detail != "" : Text {
             text: root.detail;
             font-family: Theme.font-ui;
-            font-size: 10.5px;
+            font-size: 11px;
             color: Theme.text-secondary;
             overflow: elide;
         }
@@ -264,7 +264,7 @@ export component PerformancePage inherits Rectangle {
             Text {
                 text: root.data.sensor-status-text;
                 font-family: Theme.font-ui;
-                font-size: 10.5px;
+                font-size: 11px;
                 color: Theme.text-muted;
                 wrap: word-wrap;
             }
@@ -317,7 +317,7 @@ export component PerformancePage inherits Rectangle {
                         : root.selected-device == 4 ? root.data.disk-active-text
                         : root.data.net-recv-text;
                     font-family: Theme.font-ui;
-                    font-size: 26px;
+                    font-size: 28px;
                     font-weight: 600;
                     color: Theme.accent;
                     vertical-alignment: center;
@@ -383,7 +383,7 @@ export component PerformancePage inherits Rectangle {
                 Text {
                     text: root.data.cpu-sensor-status;
                     font-family: Theme.font-ui;
-                    font-size: 10.5px;
+                    font-size: 11px;
                     color: Theme.text-muted;
                     overflow: elide;
                 }

@@ -12,12 +12,13 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use slint::winit_030::winit::dpi::{LogicalSize, PhysicalPosition};
 use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::window::WindowAttributes;
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer,
-    VecModel,
+    Timer, TimerMode, VecModel,
 };
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -460,6 +461,80 @@ thread_local! {
     static AOT_MENU_ITEM: RefCell<Option<CheckMenuItem>> = const { RefCell::new(None) };
     static TRAY_ICON: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
     static UI_ICON_CACHE: RefCell<HashMap<String, Image>> = RefCell::new(HashMap::new());
+    static STATUS_TIMER_PROCESS: RefCell<Option<Timer>> = const { RefCell::new(None) };
+    static STATUS_TIMER_STARTUP: RefCell<Option<Timer>> = const { RefCell::new(None) };
+    static STATUS_TIMER_SERVICE: RefCell<Option<Timer>> = const { RefCell::new(None) };
+    static STATUS_TIMER_SETTINGS: RefCell<Option<Timer>> = const { RefCell::new(None) };
+}
+
+fn schedule_status_clear(
+    slot: &'static std::thread::LocalKey<RefCell<Option<Timer>>>,
+    ui: &AppWindow,
+    is_error: bool,
+    clear_fn: fn(&AppWindow),
+) {
+    let delay = Duration::from_secs(if is_error { 7 } else { 4 });
+    let weak = ui.as_weak();
+    slot.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        let timer = opt.get_or_insert_with(Timer::default);
+        timer.stop();
+        timer.start(TimerMode::SingleShot, delay, move || {
+            if let Some(ui) = weak.upgrade() {
+                clear_fn(&ui);
+            }
+        });
+    });
+}
+
+fn set_process_status(ui: &AppWindow, msg: impl Into<slint::SharedString>, is_error: bool) {
+    ui.set_process_status_error(is_error);
+    ui.set_process_status(msg.into());
+    schedule_status_clear(&STATUS_TIMER_PROCESS, ui, is_error, |u| {
+        u.set_process_status("".into());
+        u.set_process_status_error(false);
+    });
+}
+
+fn set_startup_status(ui: &AppWindow, msg: impl Into<slint::SharedString>, is_error: bool) {
+    ui.set_startup_status_error(is_error);
+    ui.set_startup_status(msg.into());
+    schedule_status_clear(&STATUS_TIMER_STARTUP, ui, is_error, |u| {
+        u.set_startup_status("".into());
+        u.set_startup_status_error(false);
+    });
+}
+
+fn set_service_status(ui: &AppWindow, msg: impl Into<slint::SharedString>, is_error: bool) {
+    ui.set_service_status_error(is_error);
+    ui.set_service_status(msg.into());
+    schedule_status_clear(&STATUS_TIMER_SERVICE, ui, is_error, |u| {
+        u.set_service_status("".into());
+        u.set_service_status_error(false);
+    });
+}
+
+fn set_settings_status(ui: &AppWindow, msg: impl Into<slint::SharedString>, is_error: bool) {
+    ui.set_settings_status_error(is_error);
+    ui.set_settings_status(msg.into());
+    schedule_status_clear(&STATUS_TIMER_SETTINGS, ui, is_error, |u| {
+        u.set_settings_status("".into());
+        u.set_settings_status_error(false);
+    });
+}
+
+fn save_window_placement(ui: &AppWindow, cfg: &Arc<Mutex<Config>>) {
+    if let Some((w, h, x, y, maximized)) = win32_style::capture_window_placement(ui.window()) {
+        let mut guard = cfg.lock().unwrap();
+        guard.window_width = w;
+        guard.window_height = h;
+        if let (Some(px), Some(py)) = (x, y) {
+            guard.window_x = Some(px);
+            guard.window_y = Some(py);
+        }
+        guard.window_maximized = maximized;
+        let _ = guard.save();
+    }
 }
 
 fn resolve_ui_icon(icon_key: &str, raw: Option<&RawIcon>) -> (Image, bool) {
@@ -509,12 +584,13 @@ fn show_window(
     }
     let _ = ui.show();
     let _ = sync_theme_and_dwm(ui, cfg);
-    win32_style::restore_and_focus(ui.window(), cfg.always_on_top);
+    win32_style::restore_and_focus(ui.window(), cfg.always_on_top, cfg.window_maximized);
     worker.send(WorkerCommand::SetVisible(true));
     worker.send(WorkerCommand::RefreshOnce);
 }
 
-fn hide_window(ui: &AppWindow, worker: &TelemetryWorker) {
+fn hide_window(ui: &AppWindow, cfg: &Arc<Mutex<Config>>, worker: &TelemetryWorker) {
+    save_window_placement(ui, cfg);
     worker.send(WorkerCommand::SetVisible(false));
     clear_ui_icon_cache();
     let _ = ui.hide();
@@ -621,15 +697,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let start_minimized = args.minimized || initial_cfg.start_minimized;
     let initial_tab = args.tab.unwrap_or(initial_cfg.default_tab);
 
+    let saved_w = initial_cfg.window_width;
+    let saved_h = initial_cfg.window_height;
+    let saved_pos = initial_cfg.window_x.zip(initial_cfg.window_y).filter(|&(x, y)| {
+        win32_style::is_rect_visible_on_any_monitor(x, y, saved_w as i32, saved_h as i32)
+    });
+    let start_maximized = initial_cfg.window_maximized;
+
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .with_winit_window_attributes_hook(move |attrs: WindowAttributes| {
-            attrs.with_transparent(true).with_visible(!start_minimized)
+            let mut a = attrs
+                .with_transparent(true)
+                .with_visible(!start_minimized)
+                .with_inner_size(LogicalSize::new(saved_w as f64, saved_h as f64));
+            if let Some((x, y)) = saved_pos {
+                a = a.with_position(PhysicalPosition::new(x, y));
+            }
+            a
         })
         .select()?;
 
     let ui = AppWindow::new()?;
     diag("window_created");
+    ui.window()
+        .set_size(slint::LogicalSize::new(saved_w as f32, saved_h as f32));
     ui.set_app_name(APP_NAME.into());
     ui.set_app_version(APP_VERSION.into());
     ui.set_active_tab(initial_tab.as_index());
@@ -677,6 +769,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 let (icon, has_icon) =
                                     resolve_ui_icon(&p.icon_key, p.icon.as_deref());
+                                let is_critical = processes::is_critical_process(p.pid, &p.name);
                                 ProcessRowData {
                                     pid: p.pid as i32,
                                     name: p.name.into(),
@@ -696,6 +789,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     has_icon,
                                     cpu_high: p.cpu_pct >= 5.0,
                                     group_count: p.group_count as i32,
+                                    is_critical,
                                 }
                             })
                             .collect();
@@ -752,8 +846,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Err(msg) => {
-                ui.set_settings_status_error(true);
-                ui.set_settings_status(msg.into());
+                set_settings_status(&ui, msg, true);
             }
         }
     }
@@ -847,6 +940,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             let _ = slint::invoke_from_event_loop(move || {
                 if target_id == id_quit {
+                    if let Some(ui) = weak_inner.upgrade() {
+                        save_window_placement(&ui, &cfg_inner);
+                    }
                     worker_inner.send(WorkerCommand::Shutdown);
                     let _ = slint::quit_event_loop();
                 } else if target_id == id_aot {
@@ -872,14 +968,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             sync_integration_state(&ui, &guard, hk_active);
                             match res {
                                 Ok(()) => {
-                                    ui.set_settings_status_error(false);
-                                    ui.set_settings_status(
-                                        "Restored default Windows Task Manager.".into(),
+                                    set_settings_status(
+                                        &ui,
+                                        "Restored default Windows Task Manager.",
+                                        false,
                                     );
                                 }
                                 Err(msg) => {
-                                    ui.set_settings_status_error(true);
-                                    ui.set_settings_status(msg.into());
+                                    set_settings_status(&ui, msg, true);
                                 }
                             }
                         }
@@ -921,6 +1017,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 IpcCommand::Quit => {
+                    if let Some(ui) = weak_inner.upgrade() {
+                        save_window_placement(&ui, &cfg_inner);
+                    }
                     worker_inner.send(WorkerCommand::Shutdown);
                     let _ = slint::quit_event_loop();
                 }
@@ -1092,8 +1191,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 sync_model_rc(&ui.get_service_rows(), mapped);
                             }
                             Err(msg) => {
-                                ui.set_service_status_error(true);
-                                ui.set_service_status(msg.into());
+                                set_service_status(&ui, msg, true);
                             }
                         }
                     }
@@ -1235,13 +1333,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 match res {
                     Ok(()) => {
-                        ui.set_process_status_error(false);
-                        ui.set_process_status(format!("Ended process (PID {pid}).").into());
+                        set_process_status(&ui, format!("Ended process (PID {pid})."), false);
                         worker_c.send(WorkerCommand::RefreshOnce);
                     }
                     Err(msg) => {
-                        ui.set_process_status_error(true);
-                        ui.set_process_status(msg.into());
+                        set_process_status(&ui, msg, true);
                     }
                 }
             }
@@ -1255,15 +1351,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 match res {
                     Ok(count) => {
-                        ui.set_process_status_error(false);
-                        ui.set_process_status(
-                            format!("Ended process tree ({count} process(es)).").into(),
+                        set_process_status(
+                            &ui,
+                            format!("Ended process tree ({count} process(es))."),
+                            false,
                         );
                         worker_c.send(WorkerCommand::RefreshOnce);
                     }
                     Err(msg) => {
-                        ui.set_process_status_error(true);
-                        ui.set_process_status(msg.into());
+                        set_process_status(&ui, msg, true);
                     }
                 }
             }
@@ -1282,13 +1378,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(ui) = weak_in.upgrade() {
                         match res {
                             Ok(()) => {
-                                ui.set_process_status_error(false);
-                                ui.set_process_status(format!("Restarted PID {pid}.").into());
+                                set_process_status(&ui, format!("Restarted PID {pid}."), false);
                                 worker_in.send(WorkerCommand::RefreshOnce);
                             }
                             Err(msg) => {
-                                ui.set_process_status_error(true);
-                                ui.set_process_status(msg.into());
+                                set_process_status(&ui, msg, true);
                             }
                         }
                     }
@@ -1304,19 +1398,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 match res {
                     Ok(()) => {
-                        ui.set_process_status_error(false);
-                        ui.set_process_status(
+                        set_process_status(
+                            &ui,
                             format!(
                                 "{} Efficiency mode for PID {pid}.",
                                 if enable { "Enabled" } else { "Disabled" }
-                            )
-                            .into(),
+                            ),
+                            false,
                         );
                         worker_c.send(WorkerCommand::RefreshOnce);
                     }
                     Err(msg) => {
-                        ui.set_process_status_error(true);
-                        ui.set_process_status(msg.into());
+                        set_process_status(&ui, msg, true);
                     }
                 }
             }
@@ -1330,19 +1423,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 match res {
                     Ok(()) => {
-                        ui.set_process_status_error(false);
-                        ui.set_process_status(
-                            format!("Set priority of PID {pid} to {}.", prio.label()).into(),
+                        set_process_status(
+                            &ui,
+                            format!("Set priority of PID {pid} to {}.", prio.label()),
+                            false,
                         );
                     }
                     Err(msg) => {
-                        ui.set_process_status_error(true);
-                        ui.set_process_status(msg.into());
+                        set_process_status(&ui, msg, true);
                     }
                 }
             }
         });
     }
+    ui.on_process_query_priority(|pid| {
+        if pid <= 4 {
+            return -1;
+        }
+        processes::get_process_priority(pid as u32)
+            .map(|p| p.as_index())
+            .unwrap_or(-1)
+    });
     {
         let weak = ui.as_weak();
         ui.on_process_copy_text(move |txt, label| {
@@ -1350,12 +1451,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 match res {
                     Ok(()) => {
-                        ui.set_process_status_error(false);
-                        ui.set_process_status(format!("{label}: {txt}").into());
+                        set_process_status(&ui, format!("{label}: {txt}"), false);
                     }
                     Err(msg) => {
-                        ui.set_process_status_error(true);
-                        ui.set_process_status(msg.into());
+                        set_process_status(&ui, msg, true);
                     }
                 }
             }
@@ -1366,8 +1465,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_process_open_location(move |path| {
             if let Err(msg) = processes::open_file_location(path.as_str()) {
                 if let Some(ui) = weak.upgrade() {
-                    ui.set_process_status_error(true);
-                    ui.set_process_status(msg.into());
+                    set_process_status(&ui, msg, true);
                 }
             }
         });
@@ -1380,13 +1478,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 match res {
                     Ok(()) => {
-                        ui.set_process_status_error(false);
-                        ui.set_process_status(format!("Launched '{cmd}'.").into());
+                        set_process_status(&ui, format!("Launched '{cmd}'."), false);
                         worker_c.send(WorkerCommand::RefreshOnce);
                     }
                     Err(msg) => {
-                        ui.set_process_status_error(true);
-                        ui.set_process_status(msg.into());
+                        set_process_status(&ui, msg, true);
                     }
                 }
             }
@@ -1442,19 +1538,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 match res {
                     Ok(()) => {
-                        ui.set_startup_status_error(false);
-                        ui.set_startup_status(
+                        set_startup_status(
+                            &ui,
                             format!(
                                 "{} '{}'.",
                                 if enabled { "Enabled" } else { "Disabled" },
                                 entry.name
-                            )
-                            .into(),
+                            ),
+                            false,
                         );
                     }
                     Err(msg) => {
-                        ui.set_startup_status_error(true);
-                        ui.set_startup_status(msg.into());
+                        set_startup_status(&ui, msg, true);
                     }
                 }
                 rs();
@@ -1466,8 +1561,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_startup_open_location(move |path| {
             if let Err(msg) = processes::open_file_location(path.as_str()) {
                 if let Some(ui) = weak.upgrade() {
-                    ui.set_startup_status_error(true);
-                    ui.set_startup_status(msg.into());
+                    set_startup_status(&ui, msg, true);
                 }
             }
         });
@@ -1535,12 +1629,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     ServiceAction::Stop => "Stopped",
                                     ServiceAction::Restart => "Restarted",
                                 };
-                                ui.set_service_status_error(false);
-                                ui.set_service_status(format!("{verb} '{name_s}'.").into());
+                                set_service_status(&ui, format!("{verb} '{name_s}'."), false);
                             }
                             Err(msg) => {
-                                ui.set_service_status_error(true);
-                                ui.set_service_status(msg.into());
+                                set_service_status(&ui, msg, true);
                             }
                         }
                         if let Ok(rows) = refreshed {
@@ -1671,14 +1763,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             guard.start_minimized = enabled;
             let _ = guard.save();
             if let Some(ui) = weak.upgrade() {
-                ui.set_settings_status_error(false);
-                ui.set_settings_status(
+                set_settings_status(
+                    &ui,
                     if enabled {
                         "RustManager will start minimized in the system tray."
                     } else {
                         "RustManager will show its window on manual launch (logon task still starts in tray)."
-                    }
-                    .into(),
+                    },
+                    false,
                 );
             }
         });
@@ -1742,8 +1834,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 let hk_active = hk_c.lock().unwrap().is_some();
                 sync_integration_state(&ui, &guard, hk_active);
-                ui.set_settings_status_error(is_err);
-                ui.set_settings_status(msg.into());
+                set_settings_status(&ui, msg, is_err);
             }
         });
     }
@@ -1756,19 +1847,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let _ = guard.save();
             if let Some(ui) = weak.upgrade() {
                 if enabled && !integration::is_elevated() {
-                    ui.set_settings_status_error(false);
-                    ui.set_settings_status(
-                        "Enabled. Next launch will request Administrator rights.".into(),
+                    set_settings_status(
+                        &ui,
+                        "Enabled. Next launch will request Administrator rights.",
+                        false,
                     );
                 } else {
-                    ui.set_settings_status_error(false);
-                    ui.set_settings_status(
+                    set_settings_status(
+                        &ui,
                         if enabled {
                             "Always run as Administrator enabled."
                         } else {
                             "Always run as Administrator disabled."
-                        }
-                        .into(),
+                        },
+                        false,
                     );
                 }
             }
@@ -1784,19 +1876,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 match res {
                     Ok(()) => {
-                        ui.set_settings_status_error(false);
-                        ui.set_settings_status(
+                        set_settings_status(
+                            &ui,
                             if enabled {
                                 "Scheduled logon startup task created (starts minimized in tray)."
                             } else {
                                 "Scheduled logon startup task removed."
-                            }
-                            .into(),
+                            },
+                            false,
                         );
                     }
                     Err(msg) => {
-                        ui.set_settings_status_error(true);
-                        ui.set_settings_status(msg.into());
+                        set_settings_status(&ui, msg, true);
                     }
                 }
                 let hk_active = hk_c.lock().unwrap().is_some();
@@ -1824,18 +1915,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(ui) = weak.upgrade() {
                     match res {
                         Ok(()) => {
-                            ui.set_settings_status_error(false);
-                            ui.set_settings_status(
+                            set_settings_status(
+                                &ui,
                                 format!(
                                     "Updated logon task privilege to {}.",
                                     if elevated { "Elevated" } else { "Standard" }
-                                )
-                                .into(),
+                                ),
+                                false,
                             );
                         }
                         Err(msg) => {
-                            ui.set_settings_status_error(true);
-                            ui.set_settings_status(msg.into());
+                            set_settings_status(&ui, msg, true);
                         }
                     }
                     let hk_active = hk_c.lock().unwrap().is_some();
@@ -1853,15 +1943,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 match res {
                     Ok(path) => {
-                        ui.set_settings_status_error(false);
-                        ui.set_settings_status(
-                            format!("Installed to {} and added Start Menu shortcut.", path.display())
-                                .into(),
+                        set_settings_status(
+                            &ui,
+                            format!("Installed to {} and added Start Menu shortcut.", path.display()),
+                            false,
                         );
                     }
                     Err(msg) => {
-                        ui.set_settings_status_error(true);
-                        ui.set_settings_status(msg.into());
+                        set_settings_status(&ui, msg, true);
                     }
                 }
                 let hk_active = hk_c.lock().unwrap().is_some();
@@ -1876,14 +1965,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 match res {
                     Ok(path) => {
-                        ui.set_settings_status_error(false);
-                        ui.set_settings_status(
-                            format!("Created Desktop shortcut at {}.", path.display()).into(),
+                        set_settings_status(
+                            &ui,
+                            format!("Created Desktop shortcut at {}.", path.display()),
+                            false,
                         );
                     }
                     Err(msg) => {
-                        ui.set_settings_status_error(true);
-                        ui.set_settings_status(msg.into());
+                        set_settings_status(&ui, msg, true);
                     }
                 }
             }
@@ -1899,15 +1988,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 match res {
                     Ok(()) => {
-                        ui.set_settings_status_error(false);
-                        ui.set_settings_status(
-                            "Windows Task Manager restored (Start Menu now opens real Task Manager)."
-                                .into(),
+                        set_settings_status(
+                            &ui,
+                            "Windows Task Manager restored (Start Menu now opens real Task Manager).",
+                            false,
                         );
                     }
                     Err(msg) => {
-                        ui.set_settings_status_error(true);
-                        ui.set_settings_status(msg.into());
+                        set_settings_status(&ui, msg, true);
                     }
                 }
                 let hk_active = hk_c.lock().unwrap().is_some();
@@ -1922,12 +2010,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 match res {
                     Ok(()) => {
-                        ui.set_settings_status_error(false);
-                        ui.set_settings_status("Copied manual revert command.".into());
+                        set_settings_status(&ui, "Copied manual revert command.", false);
                     }
                     Err(msg) => {
-                        ui.set_settings_status_error(true);
-                        ui.set_settings_status(msg.into());
+                        set_settings_status(&ui, msg, true);
                     }
                 }
             }
@@ -1976,10 +2062,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui.window().on_close_requested(move || {
             if cfg_c.lock().unwrap().close_to_tray {
                 if let Some(ui) = weak.upgrade() {
-                    hide_window(&ui, &worker_c);
+                    hide_window(&ui, &cfg_c, &worker_c);
                 }
                 CloseRequestResponse::KeepWindowShown
             } else {
+                if let Some(ui) = weak.upgrade() {
+                    save_window_placement(&ui, &cfg_c);
+                }
                 worker_c.send(WorkerCommand::Shutdown);
                 let _ = slint::quit_event_loop();
                 CloseRequestResponse::HideWindow
@@ -1995,6 +2084,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 let guard = cfg_c.lock().unwrap();
                 sync_theme_and_dwm(&ui, &guard);
+                if start_maximized {
+                    win32_style::maximize_window(ui.window());
+                }
             }
         });
     } else {
@@ -2010,6 +2102,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     primary.shutdown();
     worker.send(WorkerCommand::Shutdown);
+    STATUS_TIMER_PROCESS.with(|slot| *slot.borrow_mut() = None);
+    STATUS_TIMER_STARTUP.with(|slot| *slot.borrow_mut() = None);
+    STATUS_TIMER_SERVICE.with(|slot| *slot.borrow_mut() = None);
+    STATUS_TIMER_SETTINGS.with(|slot| *slot.borrow_mut() = None);
     AOT_MENU_ITEM.with(|slot| *slot.borrow_mut() = None);
     TRAY_ICON.with(|slot| *slot.borrow_mut() = None);
     Ok(())

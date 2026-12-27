@@ -371,7 +371,7 @@ mod win {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
         DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
         DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -382,11 +382,15 @@ mod win {
         RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
     };
     use windows::Win32::UI::Controls::MARGINS;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONULL,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetForegroundWindow, GetSystemMetrics, IsIconic, LoadImageW,
-        SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST,
-        ICON_BIG, ICON_SMALL, IMAGE_FLAGS, IMAGE_ICON, SM_CXICON, SM_CXSMICON, SM_CYICON,
-        SM_CYSMICON, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WM_SETICON,
+        BringWindowToTop, GetForegroundWindow, GetSystemMetrics, GetWindowPlacement, IsIconic,
+        IsZoomed, LoadImageW, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+        HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_FLAGS, IMAGE_ICON, SM_CXICON,
+        SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_MAXIMIZE,
+        SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WM_SETICON,
     };
 
     static CACHED_ICON_SMALL: AtomicIsize = AtomicIsize::new(0);
@@ -634,11 +638,13 @@ mod win {
         }
     }
 
-    pub fn restore_and_focus(window: &slint::Window, always_on_top: bool) {
+    pub fn restore_and_focus(window: &slint::Window, always_on_top: bool, maximized: bool) {
         if let Some(hwnd) = hwnd_from_slint(window) {
             unsafe {
                 if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = ShowWindow(hwnd, if maximized { SW_MAXIMIZE } else { SW_RESTORE });
+                } else if maximized && !IsZoomed(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
                 } else {
                     let _ = ShowWindow(hwnd, SW_SHOW);
                 }
@@ -704,6 +710,89 @@ mod win {
         }
     }
 
+    pub fn is_rect_visible_on_any_monitor(x: i32, y: i32, w: i32, h: i32) -> bool {
+        let rc = RECT {
+            left: x,
+            top: y,
+            right: x.saturating_add(w.max(200)),
+            bottom: y.saturating_add(h.max(150)),
+        };
+        unsafe {
+            let hmon = MonitorFromRect(&rc, MONITOR_DEFAULTTONULL);
+            if hmon.is_invalid() {
+                return false;
+            }
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut info).as_bool() {
+                // Ensure the title bar area is reachable inside the monitor work area.
+                let wa = info.rcWork;
+                x < wa.right - 80
+                    && rc.right > wa.left + 80
+                    && y >= wa.top - 16
+                    && y < wa.bottom - 60
+            } else {
+                true
+            }
+        }
+    }
+
+    pub fn capture_window_placement(
+        window: &slint::Window,
+    ) -> Option<(u32, u32, Option<i32>, Option<i32>, bool)> {
+        let hwnd = hwnd_from_slint(window)?;
+        unsafe {
+            let maximized = IsZoomed(hwnd).as_bool();
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                let scale = window.scale_factor().max(0.5);
+                if maximized || IsIconic(hwnd).as_bool() {
+                    // Use the normal (restored) rect so unmaximizing returns to the right size.
+                    let rc = wp.rcNormalPosition;
+                    let phys_w = (rc.right - rc.left).max(0) as f32;
+                    let phys_h = (rc.bottom - rc.top).max(0) as f32;
+                    let logical_w = (phys_w / scale).round().clamp(760.0, 7680.0) as u32;
+                    let logical_h = (phys_h / scale).round().clamp(500.0, 4320.0) as u32;
+                    let mut x = rc.left;
+                    let mut y = rc.top;
+                    // rcNormalPosition is in workspace coords; convert to screen coords when possible.
+                    let hmon = MonitorFromRect(&rc, MONITOR_DEFAULTTONULL);
+                    if !hmon.is_invalid() {
+                        let mut info = MONITORINFO {
+                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+                            x += info.rcWork.left - info.rcMonitor.left;
+                            y += info.rcWork.top - info.rcMonitor.top;
+                        }
+                    }
+                    return Some((logical_w, logical_h, Some(x), Some(y), maximized));
+                } else {
+                    let logical = window.size().to_logical(scale);
+                    let pos = window.position();
+                    let w = logical.width.round().clamp(760.0, 7680.0) as u32;
+                    let h = logical.height.round().clamp(500.0, 4320.0) as u32;
+                    return Some((w, h, Some(pos.x), Some(pos.y), false));
+                }
+            }
+            None
+        }
+    }
+
+    pub fn maximize_window(window: &slint::Window) {
+        if let Some(hwnd) = hwnd_from_slint(window) {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+
     pub fn trim_working_set() {
         unsafe {
             let process = windows::Win32::System::Threading::GetCurrentProcess();
@@ -751,14 +840,51 @@ pub fn apply_window_icon(window: &slint::Window) {
     }
 }
 
-pub fn restore_and_focus(window: &slint::Window, always_on_top: bool) {
+pub fn restore_and_focus(window: &slint::Window, always_on_top: bool, maximized: bool) {
     #[cfg(windows)]
     {
-        win::restore_and_focus(window, always_on_top);
+        win::restore_and_focus(window, always_on_top, maximized);
     }
     #[cfg(not(windows))]
     {
-        let _ = (window, always_on_top);
+        let _ = (window, always_on_top, maximized);
+    }
+}
+
+pub fn capture_window_placement(
+    window: &slint::Window,
+) -> Option<(u32, u32, Option<i32>, Option<i32>, bool)> {
+    #[cfg(windows)]
+    {
+        win::capture_window_placement(window)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+pub fn is_rect_visible_on_any_monitor(x: i32, y: i32, w: i32, h: i32) -> bool {
+    #[cfg(windows)]
+    {
+        win::is_rect_visible_on_any_monitor(x, y, w, h)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y, w, h);
+        true
+    }
+}
+
+pub fn maximize_window(window: &slint::Window) {
+    #[cfg(windows)]
+    {
+        win::maximize_window(window);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
     }
 }
 

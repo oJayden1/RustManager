@@ -152,6 +152,9 @@ pub struct Config {
     pub show_system_processes: bool,
     pub window_width: u32,
     pub window_height: u32,
+    pub window_x: Option<i32>,
+    pub window_y: Option<i32>,
+    pub window_maximized: bool,
     /// Backup of any pre-existing IFEO `Debugger` value on `taskmgr.exe`.
     pub previous_ifeo_debugger: Option<String>,
 }
@@ -178,6 +181,9 @@ impl Default for Config {
             show_system_processes: true,
             window_width: 1120,
             window_height: 740,
+            window_x: None,
+            window_y: None,
+            window_maximized: false,
             previous_ifeo_debugger: None,
         }
     }
@@ -359,6 +365,11 @@ mod tests {
             ctrl_shift_esc_hook: false,
             startup_privilege: StartupPrivilege::Standard,
             default_tab: ActiveTab::Performance,
+            window_width: 1280,
+            window_height: 820,
+            window_x: Some(120),
+            window_y: Some(80),
+            window_maximized: true,
             previous_ifeo_debugger: Some(r"C:\Tools\procexp.exe".into()),
             ..Default::default()
         };
@@ -374,6 +385,11 @@ mod tests {
         assert!(!loaded.ctrl_shift_esc_hook);
         assert_eq!(loaded.startup_privilege, StartupPrivilege::Standard);
         assert_eq!(loaded.default_tab, ActiveTab::Performance);
+        assert_eq!(loaded.window_width, 1280);
+        assert_eq!(loaded.window_height, 820);
+        assert_eq!(loaded.window_x, Some(120));
+        assert_eq!(loaded.window_y, Some(80));
+        assert!(loaded.window_maximized);
         assert_eq!(
             loaded.previous_ifeo_debugger.as_deref(),
             Some(r"C:\Tools\procexp.exe")

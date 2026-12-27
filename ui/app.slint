@@ -10,7 +10,7 @@ export { Theme, ProcessRowData, PerfData, StartupRowData, ServiceRowData }
 
 export component AppWindow inherits Window {
     in property <string> app-name: "RustManager";
-    in property <string> app-version: "0.3.2";
+    in property <string> app-version: "0.3.3";
     in-out property <int> active-tab: 0;
     in property <bool> is-elevated: false;
     in-out property <bool> nav-collapsed: false;
@@ -90,6 +90,7 @@ export component AppWindow inherits Window {
     callback process-restart(int, string);
     callback process-toggle-efficiency-mode(int, bool);
     callback process-set-priority(int, int);
+    pure callback process-query-priority(int) -> int;
     callback process-copy-text(string, string);
     callback process-open-location(string);
     callback process-run-task(string, bool);
@@ -162,9 +163,30 @@ export component AppWindow inherits Window {
             } else if ev.text == Key.F5 {
                 root.force-refresh();
                 return accept;
-            } else if ev.text == Key.Delete && root.active-tab == 0 {
-                if !proc-page.text-input-focused {
+            } else if root.active-tab == 0 && !proc-page.text-input-focused {
+                if ev.text == Key.Delete {
                     proc-page.trigger-delete-selected();
+                    return accept;
+                } else if ev.text == Key.UpArrow {
+                    proc-page.move-selection(-1);
+                    return accept;
+                } else if ev.text == Key.DownArrow {
+                    proc-page.move-selection(1);
+                    return accept;
+                } else if ev.text == Key.PageUp {
+                    proc-page.move-selection(-10);
+                    return accept;
+                } else if ev.text == Key.PageDown {
+                    proc-page.move-selection(10);
+                    return accept;
+                } else if ev.text == Key.Home {
+                    proc-page.jump-selection(false);
+                    return accept;
+                } else if ev.text == Key.End {
+                    proc-page.jump-selection(true);
+                    return accept;
+                } else if ev.text == Key.Menu || (ev.modifiers.shift && ev.text == Key.F10) {
+                    proc-page.open-context-menu-for-selected();
                     return accept;
                 }
             }
@@ -245,31 +267,46 @@ export component AppWindow inherits Window {
                                                 : root.active-tab == 3 ? "Windows Service Control Manager"
                                                 : "Appearance, tray behavior, and Windows integration";
                                             font-family: Theme.font-ui;
-                                            font-size: 11.5px;
+                                            font-size: 12px;
                                             color: Theme.text-secondary;
                                             overflow: elide;
                                         }
                                     }
 
-                                    HorizontalLayout {
-                                        alignment: center;
-                                        spacing: 6px;
+                                    if root.active-tab != 4 : Rectangle {
+                                        height: 30px;
+                                        border-radius: 6px;
+                                        background: hdr-ref.has-hover ? Theme.card-hover : Theme.card-bg;
+                                        border-width: 1px;
+                                        border-color: Theme.card-border;
+                                        y: (parent.height - self.height) / 2;
 
-                                        Rectangle {
-                                            width: 8px;
-                                            height: 8px;
-                                            border-radius: 4px;
-                                            background: Theme.accent;
-                                            y: (parent.height - self.height) / 2;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 12px;
+                                            spacing: 6px;
+                                            alignment: center;
+
+                                            Text {
+                                                text: "\u{E72C}";
+                                                font-family: Theme.font-icon;
+                                                font-size: 12px;
+                                                color: Theme.text-secondary;
+                                                vertical-alignment: center;
+                                            }
+
+                                            Text {
+                                                text: "Refresh";
+                                                font-family: Theme.font-ui;
+                                                font-size: 12px;
+                                                color: Theme.text-primary;
+                                                vertical-alignment: center;
+                                            }
                                         }
 
-                                        Text {
-                                            text: Theme.use-amoled ? "AMOLED"
-                                                : (root.use-mica && root.mica-supported ? "Mica" : "Solid");
-                                            font-family: Theme.font-ui;
-                                            font-size: 11px;
-                                            color: Theme.text-muted;
-                                            vertical-alignment: center;
+                                        hdr-ref := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.force-refresh(); }
                                         }
                                     }
                                 }
@@ -295,6 +332,7 @@ export component AppWindow inherits Window {
                                         restart-task(pid, path) => { root.process-restart(pid, path); }
                                         toggle-efficiency-mode(pid, enable) => { root.process-toggle-efficiency-mode(pid, enable); }
                                         set-priority(pid, p) => { root.process-set-priority(pid, p); }
+                                        query-priority(pid) => { root.process-query-priority(pid) }
                                         copy-text(txt, lbl) => { root.process-copy-text(txt, lbl); }
                                         open-location(path) => { root.process-open-location(path); }
                                         run-new-task(cmd, elev) => { root.process-run-task(cmd, elev); }
@@ -422,7 +460,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: root.app-name + " v" + root.app-version;
                             font-family: Theme.font-ui;
-                            font-size: 10.5px;
+                            font-size: 11px;
                             color: Theme.text-muted;
                             vertical-alignment: center;
                             overflow: elide;

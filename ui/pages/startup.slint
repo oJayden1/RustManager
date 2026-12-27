@@ -36,7 +36,7 @@ component StartupFilterChip inherits Rectangle {
         Text {
             text: root.label;
             font-family: Theme.font-ui;
-            font-size: 11.5px;
+            font-size: 12px;
             font-weight: root.active ? 600 : 400;
             color: root.active ? Theme.on-accent : Theme.text-secondary;
             vertical-alignment: center;
@@ -204,7 +204,7 @@ export component StartupPage inherits Rectangle {
             Text {
                 text: root.rows.length + " of " + root.total-count + " startup items";
                 font-family: Theme.font-ui;
-                font-size: 11.5px;
+                font-size: 12px;
                 color: Theme.text-muted;
                 vertical-alignment: center;
             }
@@ -223,7 +223,7 @@ export component StartupPage inherits Rectangle {
                 Text {
                     text: root.status-message;
                     font-family: Theme.font-ui;
-                    font-size: 11.5px;
+                    font-size: 12px;
                     color: root.status-is-error ? Theme.status-bad : Theme.text-primary;
                     vertical-alignment: center;
                     overflow: elide;
@@ -285,8 +285,13 @@ export component StartupPage inherits Rectangle {
                     background: Theme.divider;
                 }
 
-                ListView {
+                Rectangle {
                     vertical-stretch: 1;
+                    background: transparent;
+
+                    ListView {
+                        width: 100%;
+                        height: 100%;
 
                     for row in root.rows : Rectangle {
                         height: 38px;
@@ -349,7 +354,7 @@ export component StartupPage inherits Rectangle {
                                     horizontal-stretch: 1;
                                     text: row.name;
                                     font-family: Theme.font-ui;
-                                    font-size: 12.5px;
+                                    font-size: 12px;
                                     font-weight: 500;
                                     color: row.enabled ? Theme.text-primary : Theme.text-muted;
                                     overflow: elide;
@@ -361,7 +366,7 @@ export component StartupPage inherits Rectangle {
                                 width: 122px;
                                 text: row.publisher;
                                 font-family: Theme.font-ui;
-                                font-size: 11.5px;
+                                font-size: 12px;
                                 color: Theme.text-secondary;
                                 overflow: elide;
                                 vertical-alignment: center;
@@ -371,7 +376,7 @@ export component StartupPage inherits Rectangle {
                                 width: 112px;
                                 text: row.source-label;
                                 font-family: Theme.font-ui;
-                                font-size: 11.5px;
+                                font-size: 12px;
                                 color: Theme.text-secondary;
                                 overflow: elide;
                                 vertical-alignment: center;
@@ -381,7 +386,7 @@ export component StartupPage inherits Rectangle {
                                 horizontal-stretch: 1;
                                 text: row.command;
                                 font-family: Theme.font-ui;
-                                font-size: 11.5px;
+                                font-size: 12px;
                                 color: Theme.text-muted;
                                 overflow: elide;
                                 vertical-alignment: center;
@@ -398,6 +403,24 @@ export component StartupPage inherits Rectangle {
                                 }
                             }
                         }
+                    }
+                    }
+
+                    if root.rows.length == 0 : Text {
+                        width: 100%;
+                        height: 100%;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        font-family: Theme.font-ui;
+                        font-size: 12px;
+                        color: Theme.text-muted;
+                        text: root.search-text != ""
+                            ? "No startup apps match \"" + root.search-text + "\""
+                            : root.state-filter == 1
+                                ? "No enabled startup apps"
+                                : root.state-filter == 2
+                                    ? "No disabled startup apps"
+                                    : "No startup apps found";
                     }
                 }
             }

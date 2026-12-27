@@ -17,12 +17,15 @@ export struct ProcessRowData {
     has-icon: bool,
     cpu-high: bool,
     group-count: int,
+    is-critical: bool,
 }
 
 component ContextMenuItem inherits Rectangle {
     in property <string> label;
     in property <bool> enabled: true;
     in property <bool> danger: false;
+    in property <bool> show-check-slot: false;
+    in property <bool> checked: false;
     callback clicked();
 
     height: 28px;
@@ -33,42 +36,27 @@ component ContextMenuItem inherits Rectangle {
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 10px;
+        spacing: 8px;
+
+        if root.show-check-slot : Text {
+            width: 12px;
+            text: root.checked ? "\u{E73E}" : "";
+            font-family: Theme.font-icon;
+            font-size: 11px;
+            color: Theme.accent;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
         Text {
+            horizontal-stretch: 1;
             text: root.label;
             font-family: Theme.font-ui;
             font-size: 12px;
+            font-weight: root.checked ? 600 : 400;
             color: root.danger ? Theme.status-bad : Theme.text-primary;
             vertical-alignment: center;
         }
-    }
-
-    t := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-}
-
-component PriorityChip inherits Rectangle {
-    in property <string> label;
-    in property <bool> enabled: true;
-    callback clicked();
-
-    height: 24px;
-    horizontal-stretch: 1;
-    border-radius: 4px;
-    background: root.enabled && t.has-hover ? Theme.accent : Theme.input-bg;
-    border-width: 1px;
-    border-color: Theme.card-border;
-    opacity: root.enabled ? 1.0 : 0.4;
-
-    Text {
-        text: root.label;
-        font-family: Theme.font-ui;
-        font-size: 10px;
-        color: root.enabled && t.has-hover ? Theme.on-accent : Theme.text-secondary;
-        horizontal-alignment: center;
-        vertical-alignment: center;
     }
 
     t := TouchArea {
@@ -86,6 +74,8 @@ export component ProcessesPage inherits Rectangle {
     in-out property <string> selected-path: "";
     in-out property <bool> selected-efficiency: false;
     in-out property <int> selected-group-count: 1;
+    in-out property <bool> selected-critical: false;
+    in-out property <int> selected-priority: -1; // -1=Unknown, 0=Low..4=High
     in property <string> status-message: "";
     in property <bool> status-is-error: false;
     in-out property <int> sort-column: 3; // -1=None, 0=Name,1=PID,2=Status,3=CPU,4=Memory,5=Disk,6=GPU
@@ -100,6 +90,11 @@ export component ProcessesPage inherits Rectangle {
     in-out property <bool> show-run-bar: false;
     in-out property <string> run-command: "";
     in-out property <bool> run-elevated: false;
+
+    // Inline confirmation bar state (0=none, 1=end task critical, 2=end process tree)
+    in-out property <int> confirm-mode: 0;
+    in-out property <int> confirm-pid: -1;
+    in-out property <string> confirm-name: "";
 
     // Right-click context menu state
     in-out property <bool> ctx-open: false;
@@ -127,10 +122,97 @@ export component ProcessesPage inherits Rectangle {
     callback restart-task(int, string);
     callback toggle-efficiency-mode(int, bool);
     callback set-priority(int, int); // 0=Low..4=High
+    pure callback query-priority(int) -> int;
     callback copy-text(string, string); // (text, label)
     callback open-location(string);
     callback run-new-task(string, bool);
     callback list-focused();
+
+    function select-row(row: ProcessRowData) {
+        root.selected-pid = row.pid;
+        root.selected-name = row.name;
+        root.selected-path = row.exe-path;
+        root.selected-efficiency = row.efficiency-mode;
+        root.selected-group-count = row.group-count;
+        root.selected-critical = row.is-critical;
+        root.confirm-mode = 0;
+    }
+
+    function request-end-task() {
+        if root.selected-pid <= 0 {
+            return;
+        }
+        if root.selected-critical {
+            root.confirm-mode = 1;
+            root.confirm-pid = root.selected-pid;
+            root.confirm-name = root.selected-name;
+        } else {
+            root.confirm-mode = 0;
+            root.end-task(root.selected-pid);
+        }
+    }
+
+    function request-end-tree() {
+        if root.selected-pid <= 0 {
+            return;
+        }
+        root.confirm-mode = 2;
+        root.confirm-pid = root.selected-pid;
+        root.confirm-name = root.selected-name;
+    }
+
+    function scroll-row-into-view(idx: int) {
+        let row-top = idx * 29px;
+        let row-bottom = row-top + 29px;
+        let view-top = -proc-list.content-y;
+        let view-h = max(29px, proc-list.visible-height);
+        if row-top < view-top {
+            proc-list.content-y = -row-top;
+        } else if row-bottom > view-top + view-h {
+            proc-list.content-y = -(row-bottom - view-h);
+        }
+    }
+
+    public function move-selection(delta: int) {
+        if root.rows.length == 0 {
+            return;
+        }
+        root.ctx-open = false;
+        let cur = root.selected-row-index;
+        let next = cur < 0
+            ? (delta >= 0 ? 0 : root.rows.length - 1)
+            : max(0, min(root.rows.length - 1, cur + delta));
+        root.selected-row-index = next;
+        root.select-row(root.rows[next]);
+        root.scroll-row-into-view(next);
+    }
+
+    public function jump-selection(to-end: bool) {
+        if root.rows.length == 0 {
+            return;
+        }
+        root.ctx-open = false;
+        let next = to-end ? root.rows.length - 1 : 0;
+        root.selected-row-index = next;
+        root.select-row(root.rows[next]);
+        root.scroll-row-into-view(next);
+    }
+
+    public function open-context-menu-for-selected() {
+        if root.selected-pid <= 0 || root.rows.length == 0 {
+            return;
+        }
+        root.selected-priority = (root.selected-group-count <= 1 && root.selected-pid > 4)
+            ? root.query-priority(root.selected-pid)
+            : -1;
+        let idx = max(0, root.selected-row-index);
+        let row-screen-y = proc-list.absolute-position.y - root.absolute-position.y + proc-list.content-y + idx * 29px + 14px;
+        root.ctx-x = max(8px, min(root.width - 236px, 48px));
+        root.ctx-y = max(44px, row-screen-y);
+        root.ctx-open = true;
+    }
+
+    in-out property <int> selected-row-index: -1;
 
     public function focus-search() {
         search-box.focus();
@@ -139,6 +221,7 @@ export component ProcessesPage inherits Rectangle {
     public function clear-search-and-dismiss() {
         root.ctx-open = false;
         root.show-run-bar = false;
+        root.confirm-mode = 0;
         if root.search-text != "" {
             root.search-text = "";
             root.search-changed("");
@@ -147,7 +230,7 @@ export component ProcessesPage inherits Rectangle {
 
     public function trigger-delete-selected() {
         if !root.text-input-focused && root.selected-pid > 0 && !root.ctx-open {
-            root.end-task(root.selected-pid);
+            root.request-end-task();
         }
     }
 
@@ -184,7 +267,7 @@ export component ProcessesPage inherits Rectangle {
                 Text {
                     text: root.group-by-app ? "Grouped" : "Flat";
                     font-family: Theme.font-ui;
-                    font-size: 11.5px;
+                    font-size: 12px;
                     font-weight: root.group-by-app ? 600 : 400;
                     color: root.group-by-app ? Theme.accent : Theme.text-primary;
                     horizontal-alignment: center;
@@ -213,7 +296,7 @@ export component ProcessesPage inherits Rectangle {
                 Text {
                     text: "Run new task";
                     font-family: Theme.font-ui;
-                    font-size: 11.5px;
+                    font-size: 12px;
                     color: Theme.text-primary;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -241,7 +324,7 @@ export component ProcessesPage inherits Rectangle {
                 Text {
                     text: "End task";
                     font-family: Theme.font-ui;
-                    font-size: 11.5px;
+                    font-size: 12px;
                     font-weight: 600;
                     color: root.selected-pid > 0 ? Theme.on-accent : Theme.text-muted;
                     horizontal-alignment: center;
@@ -251,7 +334,7 @@ export component ProcessesPage inherits Rectangle {
                 end-touch := TouchArea {
                     enabled: root.selected-pid > 0;
                     mouse-cursor: pointer;
-                    clicked => { root.end-task(root.selected-pid); }
+                    clicked => { root.request-end-task(); }
                 }
             }
         }
@@ -296,7 +379,7 @@ export component ProcessesPage inherits Rectangle {
                     Text {
                         text: "Launch";
                         font-family: Theme.font-ui;
-                        font-size: 11.5px;
+                        font-size: 12px;
                         font-weight: 600;
                         color: Theme.on-accent;
                         horizontal-alignment: center;
@@ -325,7 +408,7 @@ export component ProcessesPage inherits Rectangle {
                     Text {
                         text: "Cancel";
                         font-family: Theme.font-ui;
-                        font-size: 11.5px;
+                        font-size: 12px;
                         color: Theme.text-secondary;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -334,6 +417,97 @@ export component ProcessesPage inherits Rectangle {
                     TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.show-run-bar = false; }
+                    }
+                }
+            }
+        }
+
+        // Inline confirmation bar for risky actions (End process tree / critical Windows processes)
+        if root.confirm-mode != 0 : Rectangle {
+            height: 44px;
+            border-radius: 6px;
+            background: #c42b1c1f;
+            border-width: 1px;
+            border-color: Theme.status-bad.with-alpha(0.6);
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 10px;
+                spacing: 8px;
+
+                Text {
+                    text: "\u{E7BA}";
+                    font-family: Theme.font-icon;
+                    font-size: 14px;
+                    color: Theme.status-bad;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.confirm-mode == 1
+                        ? "Warning: " + root.confirm-name + " (PID " + root.confirm-pid + ") is a critical Windows process. Ending it may crash Windows or sign you out."
+                        : "End process tree for " + root.confirm-name + " (PID " + root.confirm-pid + ") and all child processes?";
+                    font-family: Theme.font-ui;
+                    font-size: 12px;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Rectangle {
+                    width: root.confirm-mode == 2 ? 76px : 74px;
+                    height: 28px;
+                    border-radius: 5px;
+                    background: confirm-btn.has-hover ? #e04334 : Theme.status-bad;
+                    y: (parent.height - self.height) / 2;
+
+                    Text {
+                        text: root.confirm-mode == 2 ? "End tree" : "End task";
+                        font-family: Theme.font-ui;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: #111111;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    confirm-btn := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            let mode = root.confirm-mode;
+                            let pid = root.confirm-pid;
+                            root.confirm-mode = 0;
+                            if mode == 2 {
+                                root.end-task-tree(pid);
+                            } else {
+                                root.end-task(pid);
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 60px;
+                    height: 28px;
+                    border-radius: 5px;
+                    background: Theme.input-bg;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    y: (parent.height - self.height) / 2;
+
+                    Text {
+                        text: "Cancel";
+                        font-family: Theme.font-ui;
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.confirm-mode = 0; }
                     }
                 }
             }
@@ -353,7 +527,7 @@ export component ProcessesPage inherits Rectangle {
                 Text {
                     text: root.status-message;
                     font-family: Theme.font-ui;
-                    font-size: 11.5px;
+                    font-size: 12px;
                     color: root.status-is-error ? Theme.status-bad : Theme.text-primary;
                     vertical-alignment: center;
                     overflow: elide;
@@ -438,10 +612,15 @@ export component ProcessesPage inherits Rectangle {
                     background: Theme.divider;
                 }
 
-                ListView {
+                Rectangle {
                     vertical-stretch: 1;
+                    background: transparent;
 
-                    for row in root.rows : Rectangle {
+                    proc-list := ListView {
+                        width: 100%;
+                        height: 100%;
+
+                    for row[row-idx] in root.rows : Rectangle {
                         property <bool> is-selected: root.group-by-app
                             ? (root.selected-name != "" && root.selected-name == row.name)
                             : root.selected-pid == row.pid;
@@ -509,7 +688,7 @@ export component ProcessesPage inherits Rectangle {
                                 width: 60px;
                                 text: row.group-count > 1 ? "—" : row.pid;
                                 font-family: Theme.font-ui;
-                                font-size: 11.5px;
+                                font-size: 12px;
                                 color: Theme.text-muted;
                                 horizontal-alignment: right;
                                 vertical-alignment: center;
@@ -580,7 +759,7 @@ export component ProcessesPage inherits Rectangle {
                                 width: 64px;
                                 text: row.cpu-text;
                                 font-family: Theme.font-ui;
-                                font-size: 11.5px;
+                                font-size: 12px;
                                 font-weight: row.cpu-high ? 600 : 400;
                                 color: row.cpu-high ? Theme.accent : Theme.text-primary;
                                 horizontal-alignment: right;
@@ -591,7 +770,7 @@ export component ProcessesPage inherits Rectangle {
                                 width: 84px;
                                 text: row.mem-text;
                                 font-family: Theme.font-ui;
-                                font-size: 11.5px;
+                                font-size: 12px;
                                 color: Theme.text-primary;
                                 horizontal-alignment: right;
                                 vertical-alignment: center;
@@ -601,7 +780,7 @@ export component ProcessesPage inherits Rectangle {
                                 width: 80px;
                                 text: row.disk-text;
                                 font-family: Theme.font-ui;
-                                font-size: 11.5px;
+                                font-size: 12px;
                                 color: Theme.text-secondary;
                                 horizontal-alignment: right;
                                 vertical-alignment: center;
@@ -611,7 +790,7 @@ export component ProcessesPage inherits Rectangle {
                                 width: 60px;
                                 text: row.gpu-text;
                                 font-family: Theme.font-ui;
-                                font-size: 11.5px;
+                                font-size: 12px;
                                 color: Theme.text-secondary;
                                 horizontal-alignment: right;
                                 vertical-alignment: center;
@@ -621,32 +800,41 @@ export component ProcessesPage inherits Rectangle {
                         row-touch := TouchArea {
                             mouse-cursor: pointer;
                             clicked => {
-                                root.selected-pid = row.pid;
-                                root.selected-name = row.name;
-                                root.selected-path = row.exe-path;
-                                root.selected-efficiency = row.efficiency-mode;
-                                root.selected-group-count = row.group-count;
+                                root.selected-row-index = row-idx;
+                                root.select-row(row);
                                 root.ctx-open = false;
                                 root.list-focused();
                             }
                             pointer-event(ev) => {
                                 if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right {
-                                    root.selected-pid = row.pid;
-                                    root.selected-name = row.name;
-                                    root.selected-path = row.exe-path;
-                                    root.selected-efficiency = row.efficiency-mode;
-                                    root.selected-group-count = row.group-count;
-                                    root.ctx-x = max(8px, min(root.width - 228px, self.absolute-position.x - root.absolute-position.x + self.mouse-x));
-                                    if (self.absolute-position.y - root.absolute-position.y + self.mouse-y) > root.height - 282px {
-                                        root.ctx-y = max(44px, min(root.height - 282px, (self.absolute-position.y - root.absolute-position.y + self.mouse-y) - 274px));
-                                    } else {
-                                        root.ctx-y = max(44px, min(root.height - 282px, self.absolute-position.y - root.absolute-position.y + self.mouse-y));
-                                    }
+                                    root.selected-row-index = row-idx;
+                                    root.select-row(row);
+                                    root.selected-priority = (row.group-count <= 1 && row.pid > 4)
+                                        ? root.query-priority(row.pid)
+                                        : -1;
+                                    root.ctx-x = max(8px, min(root.width - 236px, self.absolute-position.x - root.absolute-position.x + self.mouse-x));
+                                    root.ctx-y = max(44px, self.absolute-position.y - root.absolute-position.y + self.mouse-y);
                                     root.ctx-open = true;
                                     root.list-focused();
                                 }
                             }
                         }
+                    }
+                    }
+
+                    if root.rows.length == 0 : Text {
+                        width: 100%;
+                        height: 100%;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        font-family: Theme.font-ui;
+                        font-size: 12px;
+                        color: Theme.text-muted;
+                        text: root.search-text != ""
+                            ? "No processes match \"" + root.search-text + "\""
+                            : root.total-count == 0
+                                ? "Loading processes…"
+                                : "No processes found";
                     }
                 }
             }
@@ -660,12 +848,13 @@ export component ProcessesPage inherits Rectangle {
         clicked => { root.ctx-open = false; }
     }
 
-    // Fluent right-click context menu
+    // Fluent right-click context menu (auto-sized to contents)
     if root.ctx-open : Rectangle {
         x: root.ctx-x;
-        y: root.ctx-y;
-        width: 220px;
-        height: 274px;
+        y: (root.ctx-y + self.preferred-height) > (root.height - 8px)
+            ? max(44px, root.ctx-y - self.preferred-height)
+            : max(44px, root.ctx-y);
+        width: 228px;
         border-radius: 8px;
         background: Theme.is-dark ? #2b2b2bf2 : #fffffff2;
         border-width: 1px;
@@ -683,7 +872,7 @@ export component ProcessesPage inherits Rectangle {
                 danger: true;
                 clicked => {
                     root.ctx-open = false;
-                    root.end-task(root.selected-pid);
+                    root.request-end-task();
                 }
             }
             ContextMenuItem {
@@ -691,7 +880,7 @@ export component ProcessesPage inherits Rectangle {
                 danger: true;
                 clicked => {
                     root.ctx-open = false;
-                    root.end-task-tree(root.selected-pid);
+                    root.request-end-tree();
                 }
             }
             ContextMenuItem {
@@ -714,27 +903,26 @@ export component ProcessesPage inherits Rectangle {
             Rectangle { height: 1px; background: Theme.divider; }
 
             VerticalLayout {
-                padding-left: 6px;
-                padding-right: 6px;
                 padding-top: 2px;
-                padding-bottom: 2px;
-                spacing: 4px;
-
-                Text {
-                    text: "Set priority";
-                    font-family: Theme.font-ui;
-                    font-size: 10.5px;
-                    color: Theme.text-muted;
-                }
+                spacing: 1px;
 
                 HorizontalLayout {
-                    spacing: 3px;
-                    PriorityChip { label: "Low"; enabled: root.selected-group-count <= 1; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 0); } }
-                    PriorityChip { label: "Bel"; enabled: root.selected-group-count <= 1; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 1); } }
-                    PriorityChip { label: "Norm"; enabled: root.selected-group-count <= 1; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 2); } }
-                    PriorityChip { label: "Abv"; enabled: root.selected-group-count <= 1; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 3); } }
-                    PriorityChip { label: "High"; enabled: root.selected-group-count <= 1; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 4); } }
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-bottom: 2px;
+                    Text {
+                        text: "Set priority";
+                        font-family: Theme.font-ui;
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                    }
                 }
+
+                ContextMenuItem { label: "Low"; show-check-slot: true; checked: root.selected-priority == 0; enabled: root.selected-group-count <= 1 && root.selected-pid > 4; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 0); } }
+                ContextMenuItem { label: "Below normal"; show-check-slot: true; checked: root.selected-priority == 1; enabled: root.selected-group-count <= 1 && root.selected-pid > 4; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 1); } }
+                ContextMenuItem { label: "Normal"; show-check-slot: true; checked: root.selected-priority == 2; enabled: root.selected-group-count <= 1 && root.selected-pid > 4; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 2); } }
+                ContextMenuItem { label: "Above normal"; show-check-slot: true; checked: root.selected-priority == 3; enabled: root.selected-group-count <= 1 && root.selected-pid > 4; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 3); } }
+                ContextMenuItem { label: "High"; show-check-slot: true; checked: root.selected-priority == 4; enabled: root.selected-group-count <= 1 && root.selected-pid > 4; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 4); } }
             }
 
             Rectangle { height: 1px; background: Theme.divider; }

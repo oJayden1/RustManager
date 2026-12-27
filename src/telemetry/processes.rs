@@ -50,15 +50,47 @@ impl ProcessPriority {
         }
     }
 
+    pub fn as_index(self) -> i32 {
+        match self {
+            ProcessPriority::Low => 0,
+            ProcessPriority::BelowNormal => 1,
+            ProcessPriority::Normal => 2,
+            ProcessPriority::AboveNormal => 3,
+            ProcessPriority::High => 4,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             ProcessPriority::Low => "Low",
-            ProcessPriority::BelowNormal => "Below Normal",
+            ProcessPriority::BelowNormal => "Below normal",
             ProcessPriority::Normal => "Normal",
-            ProcessPriority::AboveNormal => "Above Normal",
+            ProcessPriority::AboveNormal => "Above normal",
             ProcessPriority::High => "High",
         }
     }
+}
+
+/// Returns true for core Windows processes whose termination can crash the OS or session.
+pub fn is_critical_process(pid: u32, name: &str) -> bool {
+    if pid <= 4 {
+        return true;
+    }
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "system"
+            | "smss.exe"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "winlogon.exe"
+            | "services.exe"
+            | "lsass.exe"
+            | "lsm.exe"
+            | "dwm.exe"
+            | "svchost.exe"
+            | "fontdrvhost.exe"
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -755,6 +787,41 @@ pub fn restart_process(pid: u32, exe_path: &str) -> Result<(), String> {
         .map_err(|e| format!("Process ended, but failed to relaunch: {e}"))
 }
 
+/// Queries the current priority class of a process on demand (e.g. when opening the context menu).
+pub fn get_process_priority(pid: u32) -> Option<ProcessPriority> {
+    if pid <= 4 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            GetPriorityClass, OpenProcess, ABOVE_NORMAL_PRIORITY_CLASS,
+            BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+            NORMAL_PRIORITY_CLASS, PROCESS_QUERY_LIMITED_INFORMATION, REALTIME_PRIORITY_CLASS,
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let raw = GetPriorityClass(handle);
+            let _ = CloseHandle(handle);
+            match raw {
+                v if v == IDLE_PRIORITY_CLASS.0 => Some(ProcessPriority::Low),
+                v if v == BELOW_NORMAL_PRIORITY_CLASS.0 => Some(ProcessPriority::BelowNormal),
+                v if v == NORMAL_PRIORITY_CLASS.0 => Some(ProcessPriority::Normal),
+                v if v == ABOVE_NORMAL_PRIORITY_CLASS.0 => Some(ProcessPriority::AboveNormal),
+                v if v == HIGH_PRIORITY_CLASS.0 || v == REALTIME_PRIORITY_CLASS.0 => {
+                    Some(ProcessPriority::High)
+                }
+                _ => None,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 pub fn set_process_priority(pid: u32, priority: ProcessPriority) -> Result<(), String> {
     if pid <= 4 {
         return Err("Cannot change priority of critical system process.".into());
@@ -943,6 +1010,17 @@ mod tests {
         assert_eq!(normal[0].name, "chrome.exe");
         assert_eq!(normal[2].name, "code.exe");
         assert_eq!(normal[3].name, "explorer.exe");
+    }
+
+    #[test]
+    fn detects_critical_processes() {
+        assert!(is_critical_process(0, "System Idle Process"));
+        assert!(is_critical_process(4, "System"));
+        assert!(is_critical_process(612, "csrss.exe"));
+        assert!(is_critical_process(900, "DWM.EXE"));
+        assert!(is_critical_process(1100, "svchost.exe"));
+        assert!(!is_critical_process(2400, "notepad.exe"));
+        assert!(!is_critical_process(5500, "chrome.exe"));
     }
 
     #[test]
