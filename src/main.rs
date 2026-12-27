@@ -1527,6 +1527,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = ui.as_weak();
         let worker_c = Arc::clone(&worker);
+        ui.on_process_end_group(move |name| {
+            let name_s = name.to_string();
+            let res = processes::terminate_process_group(&name_s);
+            if let Some(ui) = weak.upgrade() {
+                match res {
+                    Ok(count) => {
+                        set_process_status(
+                            &ui,
+                            format!("Ended {count} process(es) in '{name_s}'."),
+                            false,
+                        );
+                        worker_c.send(WorkerCommand::RefreshOnce);
+                    }
+                    Err(msg) => {
+                        set_process_status(&ui, msg, true);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let worker_c = Arc::clone(&worker);
         ui.on_process_restart(move |pid, path| {
             let path_s = path.to_string();
             let weak_in = weak.clone();

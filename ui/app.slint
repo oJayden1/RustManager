@@ -10,7 +10,7 @@ export { Theme, ProcessRowData, PerfData, StartupRowData, ServiceRowData }
 
 export component AppWindow inherits Window {
     in property <string> app-name: "RustManager";
-    in property <string> app-version: "0.4.0";
+    in property <string> app-version: "0.4.1";
     in-out property <int> active-tab: 0;
     in property <bool> is-elevated: false;
     in-out property <bool> nav-collapsed: false;
@@ -97,6 +97,7 @@ export component AppWindow inherits Window {
     callback process-pick-window();
     callback process-end-task(int);
     callback process-end-tree(int);
+    callback process-end-group(string);
     callback process-restart(int, string);
     callback process-toggle-efficiency-mode(int, bool);
     callback process-toggle-suspend(int, bool);
@@ -379,6 +380,7 @@ export component AppWindow inherits Window {
                                         pick-window() => { root.process-pick-window(); }
                                         end-task(pid) => { root.process-end-task(pid); }
                                         end-task-tree(pid) => { root.process-end-tree(pid); }
+                                        end-group(name) => { root.process-end-group(name); }
                                         restart-task(pid, path) => { root.process-restart(pid, path); }
                                         toggle-efficiency-mode(pid, enable) => { root.process-toggle-efficiency-mode(pid, enable); }
                                         toggle-suspend(pid, susp) => { root.process-toggle-suspend(pid, susp); }

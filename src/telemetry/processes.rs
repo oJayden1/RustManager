@@ -291,6 +291,7 @@ fn process_status_rank(p: &ProcessEntry) -> u8 {
     }
 }
 
+#[cfg(test)]
 pub fn filter_and_sort(
     rows: &[ProcessEntry],
     query: &str,
@@ -837,6 +838,70 @@ pub fn terminate_process_tree(root_pid: u32) -> Result<usize, String> {
     #[cfg(not(windows))]
     {
         Err("Process tree termination is Windows-only.".into())
+    }
+}
+
+/// Terminates all processes matching `process_name` (case-insensitive) for grouped rows.
+pub fn terminate_process_group(process_name: &str) -> Result<usize, String> {
+    let target = process_name.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return Err("No process group selected.".into());
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+
+        let mut pids = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+                .map_err(|_| "Failed to snapshot processes.".to_string())?;
+            let mut pe = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut pe).is_ok() {
+                loop {
+                    let end = pe
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(pe.szExeFile.len());
+                    let exe = String::from_utf16_lossy(&pe.szExeFile[..end]);
+                    if pe.th32ProcessID > 4 && exe.eq_ignore_ascii_case(&target) {
+                        pids.push(pe.th32ProcessID);
+                    }
+                    if Process32NextW(snap, &mut pe).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+
+        if pids.is_empty() {
+            return Err(format!("No running processes found for '{process_name}'."));
+        }
+        let mut killed = 0usize;
+        for pid in pids {
+            if terminate_process(pid).is_ok() {
+                killed += 1;
+            }
+        }
+        if killed == 0 {
+            Err(format!(
+                "Could not end '{process_name}'. Elevation may be required."
+            ))
+        } else {
+            Ok(killed)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Process group termination is Windows-only.".into())
     }
 }
 

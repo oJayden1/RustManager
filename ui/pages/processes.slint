@@ -30,7 +30,7 @@ component ContextMenuItem inherits Rectangle {
     in property <bool> checked: false;
     callback clicked();
 
-    height: 28px;
+    height: 26px;
     border-radius: 4px;
     background: root.enabled && t.has-hover ? Theme.nav-selected : transparent;
     opacity: root.enabled ? 1.0 : 0.4;
@@ -104,10 +104,11 @@ export component ProcessesPage inherits Rectangle {
     in-out property <string> run-command: "";
     in-out property <bool> run-elevated: false;
 
-    // Inline confirmation bar state (0=none, 1=end task critical, 2=end process tree, 3=suspend critical)
+    // Inline confirmation bar state (0=none, 1=end task critical, 2=end process tree, 3=suspend critical, 4=end group)
     in-out property <int> confirm-mode: 0;
     in-out property <int> confirm-pid: -1;
     in-out property <string> confirm-name: "";
+    in-out property <int> confirm-count: 1;
 
     // Right-click context menu state
     in-out property <bool> ctx-open: false;
@@ -135,6 +136,7 @@ export component ProcessesPage inherits Rectangle {
     callback pick-window();
     callback end-task(int);
     callback end-task-tree(int);
+    callback end-group(string);
     callback restart-task(int, string);
     callback toggle-efficiency-mode(int, bool);
     callback toggle-suspend(int, bool);
@@ -167,6 +169,10 @@ export component ProcessesPage inherits Rectangle {
         if root.selected-pid <= 0 {
             return;
         }
+        if root.selected-group-count > 1 {
+            root.request-end-group();
+            return;
+        }
         if root.selected-critical {
             root.confirm-mode = 1;
             root.confirm-pid = root.selected-pid;
@@ -175,6 +181,16 @@ export component ProcessesPage inherits Rectangle {
             root.confirm-mode = 0;
             root.end-task(root.selected-pid);
         }
+    }
+
+    function request-end-group() {
+        if root.selected-name == "" {
+            return;
+        }
+        root.confirm-mode = 4;
+        root.confirm-pid = root.selected-pid;
+        root.confirm-name = root.selected-name;
+        root.confirm-count = root.selected-group-count;
     }
 
     function request-end-tree() {
@@ -578,7 +594,9 @@ export component ProcessesPage inherits Rectangle {
                         ? "Warning: " + root.confirm-name + " (PID " + root.confirm-pid + ") is a critical Windows process. Ending it may crash Windows or sign you out."
                         : root.confirm-mode == 3
                             ? "Warning: Suspending critical process " + root.confirm-name + " (PID " + root.confirm-pid + ") may freeze Windows."
-                            : "End process tree for " + root.confirm-name + " (PID " + root.confirm-pid + ") and all child processes?";
+                            : root.confirm-mode == 4
+                                ? "End all " + root.confirm-count + " processes in " + root.confirm-name + "?"
+                                : "End process tree for " + root.confirm-name + " (PID " + root.confirm-pid + ") and all child processes?";
                     font-family: Theme.font-ui;
                     font-size: 12px;
                     color: Theme.text-primary;
@@ -587,14 +605,14 @@ export component ProcessesPage inherits Rectangle {
                 }
 
                 Rectangle {
-                    width: root.confirm-mode == 3 ? 80px : (root.confirm-mode == 2 ? 76px : 74px);
+                    width: root.confirm-mode == 4 ? 76px : (root.confirm-mode == 3 ? 80px : (root.confirm-mode == 2 ? 76px : 74px));
                     height: 28px;
                     border-radius: 5px;
                     background: confirm-btn.has-hover ? #e04334 : Theme.status-bad;
                     y: (parent.height - self.height) / 2;
 
                     Text {
-                        text: root.confirm-mode == 3 ? "Suspend" : (root.confirm-mode == 2 ? "End tree" : "End task");
+                        text: root.confirm-mode == 4 ? "End all" : (root.confirm-mode == 3 ? "Suspend" : (root.confirm-mode == 2 ? "End tree" : "End task"));
                         font-family: Theme.font-ui;
                         font-size: 12px;
                         font-weight: 600;
@@ -608,11 +626,14 @@ export component ProcessesPage inherits Rectangle {
                         clicked => {
                             let mode = root.confirm-mode;
                             let pid = root.confirm-pid;
+                            let name = root.confirm-name;
                             root.confirm-mode = 0;
                             if mode == 2 {
                                 root.end-task-tree(pid);
                             } else if mode == 3 {
                                 root.toggle-suspend(pid, true);
+                            } else if mode == 4 {
+                                root.end-group(name);
                             } else {
                                 root.end-task(pid);
                             }
@@ -896,8 +917,39 @@ export component ProcessesPage inherits Rectangle {
                             background: Theme.accent;
                         }
 
+                        // Declared BEFORE HorizontalLayout so nested chevron TouchArea sits on top in z-order.
+                        row-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.selected-row-index = row-idx;
+                                root.select-row(row);
+                                root.ctx-open = false;
+                                root.list-focused();
+                            }
+                            double-clicked => {
+                                if row.group-count > 1 {
+                                    root.selected-row-index = row-idx;
+                                    root.select-row(row);
+                                    root.toggle-group-expand(row.name);
+                                }
+                            }
+                            pointer-event(ev) => {
+                                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right {
+                                    root.selected-row-index = row-idx;
+                                    root.select-row(row);
+                                    root.selected-priority = (row.group-count <= 1 && row.pid > 4)
+                                        ? root.query-priority(row.pid)
+                                        : -1;
+                                    root.ctx-x = max(8px, min(root.width - 236px, self.absolute-position.x - root.absolute-position.x + self.mouse-x));
+                                    root.ctx-y = max(8px, self.absolute-position.y - root.absolute-position.y + self.mouse-y);
+                                    root.ctx-open = true;
+                                    root.list-focused();
+                                }
+                            }
+                        }
+
                         HorizontalLayout {
-                            padding-left: row.is-group-child ? 30px : 12px;
+                            padding-left: row.is-group-child ? 30px : 10px;
                             padding-right: 20px;
                             spacing: 2px;
 
@@ -906,8 +958,8 @@ export component ProcessesPage inherits Rectangle {
                                 spacing: 6px;
 
                                 if row.group-count > 1 : Rectangle {
-                                    width: 16px;
-                                    height: 20px;
+                                    width: 20px;
+                                    height: 24px;
                                     y: (parent.height - self.height) / 2;
                                     border-radius: 4px;
                                     background: chev-touch.has-hover ? Theme.nav-selected : transparent;
@@ -924,6 +976,9 @@ export component ProcessesPage inherits Rectangle {
                                     chev-touch := TouchArea {
                                         mouse-cursor: pointer;
                                         clicked => {
+                                            root.selected-row-index = row-idx;
+                                            root.select-row(row);
+                                            root.ctx-open = false;
                                             root.toggle-group-expand(row.name);
                                         }
                                     }
@@ -1075,29 +1130,6 @@ export component ProcessesPage inherits Rectangle {
                                 vertical-alignment: center;
                             }
                         }
-
-                        row-touch := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                root.selected-row-index = row-idx;
-                                root.select-row(row);
-                                root.ctx-open = false;
-                                root.list-focused();
-                            }
-                            pointer-event(ev) => {
-                                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right {
-                                    root.selected-row-index = row-idx;
-                                    root.select-row(row);
-                                    root.selected-priority = (row.group-count <= 1 && row.pid > 4)
-                                        ? root.query-priority(row.pid)
-                                        : -1;
-                                    root.ctx-x = max(8px, min(root.width - 236px, self.absolute-position.x - root.absolute-position.x + self.mouse-x));
-                                    root.ctx-y = max(44px, self.absolute-position.y - root.absolute-position.y + self.mouse-y);
-                                    root.ctx-open = true;
-                                    root.list-focused();
-                                }
-                            }
-                        }
                     }
                     }
 
@@ -1127,13 +1159,14 @@ export component ProcessesPage inherits Rectangle {
         clicked => { root.ctx-open = false; }
     }
 
-    // Fluent right-click context menu (auto-sized to contents)
+    // Fluent right-click context menu (explicitly sized to layout preferred-height)
     if root.ctx-open : Rectangle {
         x: root.ctx-x;
-        y: (root.ctx-y + self.preferred-height) > (root.height - 8px)
-            ? max(44px, root.ctx-y - self.preferred-height)
-            : max(44px, root.ctx-y);
+        y: (root.ctx-y + self.height) > (root.height - 8px)
+            ? max(8px, min(root.height - self.height - 8px, root.ctx-y - self.height))
+            : max(8px, root.ctx-y);
         width: 228px;
+        height: ctx-layout.preferred-height;
         border-radius: 8px;
         background: Theme.is-dark ? #2b2b2bf2 : #fffffff2;
         border-width: 1px;
@@ -1142,11 +1175,31 @@ export component ProcessesPage inherits Rectangle {
         drop-shadow-color: #00000055;
         drop-shadow-offset-y: 4px;
 
-        VerticalLayout {
+        ctx-layout := VerticalLayout {
             padding: 6px;
             spacing: 2px;
 
-            ContextMenuItem {
+            // Grouped header menu (clean, zero greyed-out single-PID items)
+            if root.selected-group-count > 1 : ContextMenuItem {
+                label: root.selected-is-expanded
+                    ? "Collapse group"
+                    : "Expand group (" + root.selected-group-count + ")";
+                clicked => {
+                    root.ctx-open = false;
+                    root.toggle-group-expand(root.selected-name);
+                }
+            }
+            if root.selected-group-count > 1 : ContextMenuItem {
+                label: "End all tasks (" + root.selected-group-count + ")";
+                danger: true;
+                clicked => {
+                    root.ctx-open = false;
+                    root.request-end-group();
+                }
+            }
+
+            // Single-process menu (flat rows and expanded group children)
+            if root.selected-group-count <= 1 : ContextMenuItem {
                 label: "End task";
                 danger: true;
                 clicked => {
@@ -1154,7 +1207,7 @@ export component ProcessesPage inherits Rectangle {
                     root.request-end-task();
                 }
             }
-            ContextMenuItem {
+            if root.selected-group-count <= 1 : ContextMenuItem {
                 label: "End process tree";
                 danger: true;
                 clicked => {
@@ -1162,63 +1215,57 @@ export component ProcessesPage inherits Rectangle {
                     root.request-end-tree();
                 }
             }
-            ContextMenuItem {
+            if root.selected-group-count <= 1 : ContextMenuItem {
                 label: "Restart process";
-                enabled: root.selected-path != "" && root.selected-group-count <= 1;
+                enabled: root.selected-path != "";
                 clicked => {
                     root.ctx-open = false;
                     root.restart-task(root.selected-pid, root.selected-path);
                 }
             }
-            ContextMenuItem {
+            if root.selected-group-count <= 1 : ContextMenuItem {
                 label: root.selected-efficiency ? "Disable Efficiency mode" : "Turn on Efficiency mode";
-                enabled: root.selected-pid > 4 && root.selected-group-count <= 1;
+                enabled: root.selected-pid > 4;
                 clicked => {
                     root.ctx-open = false;
                     root.toggle-efficiency-mode(root.selected-pid, !root.selected-efficiency);
                 }
             }
-            ContextMenuItem {
+            if root.selected-group-count <= 1 : ContextMenuItem {
                 label: root.selected-suspended ? "Resume process" : "Suspend process";
-                enabled: root.selected-pid > 4 && root.selected-group-count <= 1;
+                enabled: root.selected-pid > 4;
                 clicked => {
                     root.ctx-open = false;
                     root.request-toggle-suspend();
                 }
             }
-            ContextMenuItem {
+            if root.selected-group-count <= 1 : ContextMenuItem {
                 label: "Set CPU affinity...";
-                enabled: root.selected-pid > 4 && root.selected-group-count <= 1;
+                enabled: root.selected-pid > 4;
                 clicked => {
                     root.ctx-open = false;
                     root.open-affinity(root.selected-pid, root.selected-name);
                 }
             }
 
-            Rectangle { height: 1px; background: Theme.divider; }
+            if root.selected-group-count <= 1 : Rectangle { height: 1px; background: Theme.divider; }
 
-            VerticalLayout {
+            if root.selected-group-count <= 1 : HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
                 padding-top: 2px;
-                spacing: 1px;
-
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    padding-bottom: 2px;
-                    Text {
-                        text: "Set priority";
-                        font-family: Theme.font-ui;
-                        font-size: 11px;
-                        color: Theme.text-muted;
-                    }
+                Text {
+                    text: "Set priority";
+                    font-family: Theme.font-ui;
+                    font-size: 11px;
+                    color: Theme.text-muted;
                 }
-
-                ContextMenuItem { label: "Low"; show-check-slot: true; checked: root.selected-priority == 0; enabled: root.selected-group-count <= 1 && root.selected-pid > 4; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 0); } }
-                ContextMenuItem { label: "Below normal"; show-check-slot: true; checked: root.selected-priority == 1; enabled: root.selected-group-count <= 1 && root.selected-pid > 4; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 1); } }
-                ContextMenuItem { label: "Normal"; show-check-slot: true; checked: root.selected-priority == 2; enabled: root.selected-group-count <= 1 && root.selected-pid > 4; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 2); } }
-                ContextMenuItem { label: "Above normal"; show-check-slot: true; checked: root.selected-priority == 3; enabled: root.selected-group-count <= 1 && root.selected-pid > 4; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 3); } }
-                ContextMenuItem { label: "High"; show-check-slot: true; checked: root.selected-priority == 4; enabled: root.selected-group-count <= 1 && root.selected-pid > 4; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 4); } }
             }
+            if root.selected-group-count <= 1 : ContextMenuItem { label: "Low"; show-check-slot: true; checked: root.selected-priority == 0; enabled: root.selected-pid > 4; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 0); } }
+            if root.selected-group-count <= 1 : ContextMenuItem { label: "Below normal"; show-check-slot: true; checked: root.selected-priority == 1; enabled: root.selected-pid > 4; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 1); } }
+            if root.selected-group-count <= 1 : ContextMenuItem { label: "Normal"; show-check-slot: true; checked: root.selected-priority == 2; enabled: root.selected-pid > 4; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 2); } }
+            if root.selected-group-count <= 1 : ContextMenuItem { label: "Above normal"; show-check-slot: true; checked: root.selected-priority == 3; enabled: root.selected-pid > 4; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 3); } }
+            if root.selected-group-count <= 1 : ContextMenuItem { label: "High"; show-check-slot: true; checked: root.selected-priority == 4; enabled: root.selected-pid > 4; clicked => { root.ctx-open = false; root.set-priority(root.selected-pid, 4); } }
 
             Rectangle { height: 1px; background: Theme.divider; }
 
@@ -1238,17 +1285,16 @@ export component ProcessesPage inherits Rectangle {
                     root.copy-text(root.selected-path, "Copied path");
                 }
             }
-            ContextMenuItem {
+            if root.selected-group-count <= 1 : ContextMenuItem {
                 label: "Copy command line";
-                enabled: root.selected-pid > 4 && root.selected-group-count <= 1;
+                enabled: root.selected-pid > 4;
                 clicked => {
                     root.ctx-open = false;
                     root.copy-cmdline(root.selected-pid);
                 }
             }
-            ContextMenuItem {
-                label: root.selected-group-count > 1 ? "Copy PID (group)" : "Copy PID (" + root.selected-pid + ")";
-                enabled: root.selected-group-count <= 1;
+            if root.selected-group-count <= 1 : ContextMenuItem {
+                label: "Copy PID (" + root.selected-pid + ")";
                 clicked => {
                     root.ctx-open = false;
                     root.copy-text(root.selected-pid + "", "Copied PID");
