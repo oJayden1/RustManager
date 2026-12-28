@@ -93,6 +93,91 @@ pub fn is_critical_process(pid: u32, name: &str) -> bool {
     )
 }
 
+/// Returns true for Windows shell processes that must never be ended directly and can only be restarted.
+pub fn is_restart_only_process(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("explorer.exe")
+}
+
+/// How a process should be restarted safely on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartStrategy {
+    /// Windows Explorer (`explorer.exe`): terminate and let Winlogon auto-respawn (or relaunch explicitly).
+    ShellExplorer,
+    /// Core executable backed by a single Windows service (restarted cleanly via SCM).
+    ServiceBacked(&'static str),
+    /// Core OS/shell host automatically respawned by Windows when terminated (do not spawn directly).
+    OsManaged,
+    /// Standard executable (or System32 core exe) restarted via terminate + respawn.
+    DirectPath,
+    /// Protected kernel/session process or multi-service host that must not be restarted directly.
+    Blocked,
+}
+
+const EXPLORER_END_BLOCKED_MSG: &str =
+    "Windows Explorer cannot be ended. Use Restart Windows Explorer instead.";
+
+/// Classifies the safe restart strategy for a given process PID and image name.
+pub fn classify_restart_strategy(pid: u32, name: &str) -> RestartStrategy {
+    if pid > 0 && pid <= 4 {
+        return RestartStrategy::Blocked;
+    }
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "system" | "system idle process" | "smss.exe" | "csrss.exe" | "wininit.exe"
+        | "winlogon.exe" | "services.exe" | "lsass.exe" | "lsm.exe" | "svchost.exe" => {
+            RestartStrategy::Blocked
+        }
+        "explorer.exe" => RestartStrategy::ShellExplorer,
+        "spoolsv.exe" => RestartStrategy::ServiceBacked("Spooler"),
+        "searchindexer.exe" => RestartStrategy::ServiceBacked("WSearch"),
+        "audiodg.exe" => RestartStrategy::ServiceBacked("Audiosrv"),
+        "dwm.exe"
+        | "fontdrvhost.exe"
+        | "sihost.exe"
+        | "startmenuexperiencehost.exe"
+        | "searchhost.exe"
+        | "searchui.exe"
+        | "searchapp.exe"
+        | "shellexperiencehost.exe"
+        | "textinputhost.exe"
+        | "lockapp.exe"
+        | "widgets.exe"
+        | "widgetservice.exe"
+        | "runtimebroker.exe"
+        | "taskhostw.exe" => RestartStrategy::OsManaged,
+        _ => RestartStrategy::DirectPath,
+    }
+}
+
+/// Resolves the canonical path for known Windows core executables when `exe_path` is unavailable.
+pub fn resolve_core_exe_path(name: &str) -> Option<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let candidate = match lower.as_str() {
+        "explorer.exe" => format!(r"{root}\explorer.exe"),
+        "ctfmon.exe" | "conhost.exe" | "dllhost.exe" | "rundll32.exe" | "cmd.exe"
+        | "powershell.exe" | "taskmgr.exe" | "notepad.exe" | "mmc.exe" | "control.exe" => {
+            format!(r"{root}\System32\{lower}")
+        }
+        "regedit.exe" => format!(r"{root}\regedit.exe"),
+        _ => return None,
+    };
+    Some(candidate)
+}
+
+/// Returns true when the UI should enable the Restart action for this process.
+pub fn is_restart_supported(pid: u32, name: &str, exe_path: &str) -> bool {
+    match classify_restart_strategy(pid, name) {
+        RestartStrategy::Blocked => false,
+        RestartStrategy::ShellExplorer
+        | RestartStrategy::ServiceBacked(_)
+        | RestartStrategy::OsManaged => true,
+        RestartStrategy::DirectPath => {
+            !exe_path.trim().is_empty() || resolve_core_exe_path(name).is_some()
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessEntry {
     pub pid: u32,
@@ -740,27 +825,110 @@ pub fn set_efficiency_mode(pid: u32, enable: bool) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+fn lookup_process_image_name(pid: u32) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut buf = [0u16; 520];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(handle);
+            if ok && len > 0 {
+                let full = String::from_utf16_lossy(&buf[..len as usize]);
+                let base = full
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(&full)
+                    .to_string();
+                if !base.is_empty() {
+                    return Some(base);
+                }
+            }
+        }
+
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut pe = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = None;
+        if Process32FirstW(snap, &mut pe).is_ok() {
+            loop {
+                if pe.th32ProcessID == pid {
+                    let end = pe
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(pe.szExeFile.len());
+                    found = Some(String::from_utf16_lossy(&pe.szExeFile[..end]));
+                    break;
+                }
+                if Process32NextW(snap, &mut pe).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
+#[cfg(not(windows))]
+fn lookup_process_image_name(_pid: u32) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+fn terminate_process_unchecked(pid: u32) -> Result<(), String> {
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    if pid <= 4 {
+        return Err("Cannot terminate critical system process.".into());
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, false, pid).map_err(|_| {
+            if GetLastError() == ERROR_ACCESS_DENIED {
+                "Access denied. Run RustManager elevated to end this process.".to_string()
+            } else {
+                format!("Could not open process (PID {pid}).")
+            }
+        })?;
+        let res = TerminateProcess(handle, 1);
+        let _ = CloseHandle(handle);
+        res.map_err(|_| format!("Failed to terminate process (PID {pid})."))
+    }
+}
+
 pub fn terminate_process(pid: u32) -> Result<(), String> {
     if pid <= 4 {
         return Err("Cannot terminate critical system process.".into());
     }
+    if let Some(name) = lookup_process_image_name(pid) {
+        if is_restart_only_process(&name) {
+            return Err(EXPLORER_END_BLOCKED_MSG.into());
+        }
+    }
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
-        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-
-        unsafe {
-            let handle = OpenProcess(PROCESS_TERMINATE, false, pid).map_err(|_| {
-                if GetLastError() == ERROR_ACCESS_DENIED {
-                    "Access denied. Run RustManager elevated to end this process.".to_string()
-                } else {
-                    format!("Could not open process (PID {pid}).")
-                }
-            })?;
-            let res = TerminateProcess(handle, 1);
-            let _ = CloseHandle(handle);
-            res.map_err(|_| format!("Failed to terminate process (PID {pid})."))
-        }
+        terminate_process_unchecked(pid)
     }
     #[cfg(not(windows))]
     {
@@ -769,9 +937,15 @@ pub fn terminate_process(pid: u32) -> Result<(), String> {
 }
 
 /// Terminates a process and all its descendant processes (parent-PID snapshot walk).
+/// Windows Explorer (`explorer.exe`) is protected and will never be ended.
 pub fn terminate_process_tree(root_pid: u32) -> Result<usize, String> {
     if root_pid <= 4 {
         return Err("Cannot terminate critical system process.".into());
+    }
+    if let Some(name) = lookup_process_image_name(root_pid) {
+        if is_restart_only_process(&name) {
+            return Err(EXPLORER_END_BLOCKED_MSG.into());
+        }
     }
     #[cfg(windows)]
     {
@@ -782,6 +956,7 @@ pub fn terminate_process_tree(root_pid: u32) -> Result<usize, String> {
         };
 
         let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut names_map: HashMap<u32, String> = HashMap::new();
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
                 .map_err(|_| "Failed to snapshot process tree.".to_string())?;
@@ -791,6 +966,15 @@ pub fn terminate_process_tree(root_pid: u32) -> Result<usize, String> {
             };
             if Process32FirstW(snap, &mut pe).is_ok() {
                 loop {
+                    let end = pe
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(pe.szExeFile.len());
+                    names_map.insert(
+                        pe.th32ProcessID,
+                        String::from_utf16_lossy(&pe.szExeFile[..end]),
+                    );
                     children_map
                         .entry(pe.th32ParentProcessID)
                         .or_default()
@@ -811,6 +995,11 @@ pub fn terminate_process_tree(root_pid: u32) -> Result<usize, String> {
             if !visited.insert(pid) || pid <= 4 {
                 continue;
             }
+            if let Some(name) = names_map.get(&pid) {
+                if is_restart_only_process(name) {
+                    continue;
+                }
+            }
             order.push(pid);
             if let Some(kids) = children_map.get(&pid) {
                 for &k in kids {
@@ -823,7 +1012,7 @@ pub fn terminate_process_tree(root_pid: u32) -> Result<usize, String> {
         order.reverse();
         let mut killed = 0usize;
         for pid in order {
-            if terminate_process(pid).is_ok() {
+            if terminate_process_unchecked(pid).is_ok() {
                 killed += 1;
             }
         }
@@ -842,10 +1031,14 @@ pub fn terminate_process_tree(root_pid: u32) -> Result<usize, String> {
 }
 
 /// Terminates all processes matching `process_name` (case-insensitive) for grouped rows.
+/// Windows Explorer (`explorer.exe`) is protected and cannot be ended as a group.
 pub fn terminate_process_group(process_name: &str) -> Result<usize, String> {
     let target = process_name.trim().to_ascii_lowercase();
     if target.is_empty() {
         return Err("No process group selected.".into());
+    }
+    if is_restart_only_process(&target) {
+        return Err(EXPLORER_END_BLOCKED_MSG.into());
     }
     #[cfg(windows)]
     {
@@ -887,7 +1080,7 @@ pub fn terminate_process_group(process_name: &str) -> Result<usize, String> {
         }
         let mut killed = 0usize;
         for pid in pids {
-            if terminate_process(pid).is_ok() {
+            if terminate_process_unchecked(pid).is_ok() {
                 killed += 1;
             }
         }
@@ -905,16 +1098,210 @@ pub fn terminate_process_group(process_name: &str) -> Result<usize, String> {
     }
 }
 
-pub fn restart_process(pid: u32, exe_path: &str) -> Result<(), String> {
-    if exe_path.trim().is_empty() {
-        return Err("Executable path unavailable; cannot restart process.".into());
+#[cfg(windows)]
+fn list_pids_by_name(target_name: &str) -> Vec<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut pids = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return pids;
+        };
+        let mut pe = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut pe).is_ok() {
+            loop {
+                let end = pe
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(pe.szExeFile.len());
+                let exe = String::from_utf16_lossy(&pe.szExeFile[..end]);
+                if pe.th32ProcessID > 4 && exe.eq_ignore_ascii_case(target_name) {
+                    pids.push(pe.th32ProcessID);
+                }
+                if Process32NextW(snap, &mut pe).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
     }
-    terminate_process(pid)?;
-    std::thread::sleep(std::time::Duration::from_millis(250));
-    Command::new(exe_path)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Process ended, but failed to relaunch: {e}"))
+    pids
+}
+
+#[cfg(windows)]
+fn current_shell_window_pid() -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+
+    unsafe {
+        let hwnd = GetShellWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid > 0 {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+}
+
+/// Restarts Windows Explorer (`explorer.exe`) safely.
+/// When `target_pid` is `None`, restarts all running `explorer.exe` instances (for grouped rows).
+#[cfg(windows)]
+fn restart_explorer(target_pid: Option<u32>, exe_path: &str) -> Result<String, String> {
+    use std::time::{Duration, Instant};
+
+    let resolved_path = if !exe_path.trim().is_empty() {
+        exe_path.trim().to_string()
+    } else {
+        resolve_core_exe_path("explorer.exe").unwrap_or_else(|| r"C:\Windows\explorer.exe".into())
+    };
+
+    let old_shell_pid = current_shell_window_pid();
+    let pids = match target_pid {
+        Some(pid) if pid > 4 => vec![pid],
+        _ => list_pids_by_name("explorer.exe"),
+    };
+
+    let killed_shell = old_shell_pid.map(|sp| pids.contains(&sp)).unwrap_or(true);
+
+    let mut killed = 0usize;
+    let mut last_err = None;
+    for pid in &pids {
+        match terminate_process_unchecked(*pid) {
+            Ok(()) => killed += 1,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if !pids.is_empty() && killed == 0 {
+        return Err(last_err.unwrap_or_else(|| "Failed to restart Windows Explorer.".into()));
+    }
+
+    if killed_shell || pids.is_empty() {
+        // Give Winlogon's AutoRestartShell a short window to respawn Explorer cleanly at user IL.
+        let wait_start = Instant::now();
+        let mut respawned = false;
+        while wait_start.elapsed() < Duration::from_millis(1500) {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(new_pid) = current_shell_window_pid() {
+                if !pids.contains(&new_pid) {
+                    respawned = true;
+                    break;
+                }
+            }
+        }
+        if !respawned {
+            Command::new(&resolved_path)
+                .spawn()
+                .map_err(|e| format!("Windows Explorer closed, but failed to relaunch: {e}"))?;
+        }
+        Ok("Restarted Windows Explorer.".into())
+    } else {
+        std::thread::sleep(Duration::from_millis(250));
+        Command::new(&resolved_path)
+            .spawn()
+            .map_err(|e| format!("Explorer window closed, but failed to relaunch: {e}"))?;
+        Ok("Restarted Explorer window.".into())
+    }
+}
+
+pub fn restart_process(pid: u32, name: &str, exe_path: &str) -> Result<String, String> {
+    let resolved_name = if !name.trim().is_empty() {
+        name.trim().to_string()
+    } else if pid > 4 {
+        lookup_process_image_name(pid).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    // Allow grouped Explorer restart when pid == 0.
+    let strategy = if pid == 0 && is_restart_only_process(&resolved_name) {
+        RestartStrategy::ShellExplorer
+    } else {
+        classify_restart_strategy(pid, &resolved_name)
+    };
+
+    match strategy {
+        RestartStrategy::Blocked => {
+            if resolved_name.eq_ignore_ascii_case("svchost.exe") {
+                Err("svchost.exe hosts multiple services. Restart the specific service from the Services tab instead.".into())
+            } else {
+                Err(format!(
+                    "'{}' is a protected system process and cannot be restarted directly.",
+                    if resolved_name.is_empty() {
+                        format!("PID {pid}")
+                    } else {
+                        resolved_name
+                    }
+                ))
+            }
+        }
+        RestartStrategy::ShellExplorer => {
+            #[cfg(windows)]
+            {
+                let target = if pid > 4 { Some(pid) } else { None };
+                restart_explorer(target, exe_path)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = exe_path;
+                Err("Restarting Windows Explorer is Windows-only.".into())
+            }
+        }
+        RestartStrategy::ServiceBacked(service_name) => {
+            crate::telemetry::services::perform_service_action(
+                service_name,
+                crate::telemetry::services::ServiceAction::Restart,
+            )?;
+            Ok(format!("Restarted {resolved_name} ({service_name} service)."))
+        }
+        RestartStrategy::OsManaged => {
+            #[cfg(windows)]
+            {
+                terminate_process_unchecked(pid)?;
+                Ok(format!(
+                    "Restarted {resolved_name}. Windows will relaunch it automatically."
+                ))
+            }
+            #[cfg(not(windows))]
+            {
+                Err("Process restart is Windows-only.".into())
+            }
+        }
+        RestartStrategy::DirectPath => {
+            let launch_path = if !exe_path.trim().is_empty() {
+                exe_path.trim().to_string()
+            } else if let Some(core_path) = resolve_core_exe_path(&resolved_name) {
+                core_path
+            } else {
+                return Err("Executable path unavailable; cannot restart process.".into());
+            };
+            #[cfg(windows)]
+            {
+                terminate_process_unchecked(pid)?;
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                Command::new(&launch_path)
+                    .spawn()
+                    .map(|_| format!("Restarted {resolved_name} (PID {pid})."))
+                    .map_err(|e| format!("Process ended, but failed to relaunch: {e}"))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = launch_path;
+                Err("Process restart is Windows-only.".into())
+            }
+        }
+    }
 }
 
 /// Queries the current priority class of a process on demand (e.g. when opening the context menu).
@@ -1473,6 +1860,78 @@ mod tests {
         assert!(is_critical_process(1100, "svchost.exe"));
         assert!(!is_critical_process(2400, "notepad.exe"));
         assert!(!is_critical_process(5500, "chrome.exe"));
+    }
+
+    #[test]
+    fn protects_explorer_as_restart_only_and_classifies_core_restarts() {
+        assert!(is_restart_only_process("explorer.exe"));
+        assert!(is_restart_only_process("  EXPLORER.EXE "));
+        assert!(!is_restart_only_process("notepad.exe"));
+        assert!(!is_restart_only_process("explorer++.exe"));
+
+        assert_eq!(
+            classify_restart_strategy(4200, "explorer.exe"),
+            RestartStrategy::ShellExplorer
+        );
+        assert_eq!(
+            classify_restart_strategy(1200, "dwm.exe"),
+            RestartStrategy::OsManaged
+        );
+        assert_eq!(
+            classify_restart_strategy(2300, "StartMenuExperienceHost.exe"),
+            RestartStrategy::OsManaged
+        );
+        assert_eq!(
+            classify_restart_strategy(2400, "SearchHost.exe"),
+            RestartStrategy::OsManaged
+        );
+        assert_eq!(
+            classify_restart_strategy(2500, "spoolsv.exe"),
+            RestartStrategy::ServiceBacked("Spooler")
+        );
+        assert_eq!(
+            classify_restart_strategy(2600, "audiodg.exe"),
+            RestartStrategy::ServiceBacked("Audiosrv")
+        );
+        assert_eq!(
+            classify_restart_strategy(2700, "SearchIndexer.exe"),
+            RestartStrategy::ServiceBacked("WSearch")
+        );
+        assert_eq!(
+            classify_restart_strategy(4, "System"),
+            RestartStrategy::Blocked
+        );
+        assert_eq!(
+            classify_restart_strategy(700, "csrss.exe"),
+            RestartStrategy::Blocked
+        );
+        assert_eq!(
+            classify_restart_strategy(950, "svchost.exe"),
+            RestartStrategy::Blocked
+        );
+        assert_eq!(
+            classify_restart_strategy(3100, "ctfmon.exe"),
+            RestartStrategy::DirectPath
+        );
+
+        // Explorer and core executables support restart even when exe_path is empty.
+        assert!(is_restart_supported(4200, "explorer.exe", ""));
+        assert!(is_restart_supported(1200, "dwm.exe", ""));
+        assert!(is_restart_supported(2500, "spoolsv.exe", ""));
+        assert!(is_restart_supported(3100, "ctfmon.exe", ""));
+        assert!(!is_restart_supported(700, "csrss.exe", r"C:\Windows\System32\csrss.exe"));
+        assert!(!is_restart_supported(950, "svchost.exe", r"C:\Windows\System32\svchost.exe"));
+        assert!(!is_restart_supported(5000, "unknown_app.exe", ""));
+        assert!(is_restart_supported(5000, "unknown_app.exe", r"C:\Apps\unknown_app.exe"));
+
+        // Core executable fallback resolution.
+        assert!(resolve_core_exe_path("explorer.exe").unwrap().to_ascii_lowercase().ends_with(r"\explorer.exe"));
+        assert!(resolve_core_exe_path("ctfmon.exe").unwrap().to_ascii_lowercase().ends_with(r"\system32\ctfmon.exe"));
+        assert!(resolve_core_exe_path("custom_app.exe").is_none());
+
+        // Group termination explicitly refuses Explorer.
+        let err = terminate_process_group("explorer.exe").unwrap_err();
+        assert!(err.to_ascii_lowercase().contains("cannot be ended"));
     }
 
     #[test]

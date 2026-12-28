@@ -10,7 +10,7 @@ export { Theme, ProcessRowData, PerfData, StartupRowData, ServiceRowData }
 
 export component AppWindow inherits Window {
     in property <string> app-name: "RustManager";
-    in property <string> app-version: "0.4.1";
+    in property <string> app-version: "0.4.2";
     in-out property <int> active-tab: 0;
     in property <bool> is-elevated: false;
     in-out property <bool> nav-collapsed: false;
@@ -98,7 +98,8 @@ export component AppWindow inherits Window {
     callback process-end-task(int);
     callback process-end-tree(int);
     callback process-end-group(string);
-    callback process-restart(int, string);
+    callback process-restart(int, string, string);
+    callback process-restart-only-blocked(string);
     callback process-toggle-efficiency-mode(int, bool);
     callback process-toggle-suspend(int, bool);
     callback process-set-priority(int, int);
@@ -381,7 +382,8 @@ export component AppWindow inherits Window {
                                         end-task(pid) => { root.process-end-task(pid); }
                                         end-task-tree(pid) => { root.process-end-tree(pid); }
                                         end-group(name) => { root.process-end-group(name); }
-                                        restart-task(pid, path) => { root.process-restart(pid, path); }
+                                        restart-task(pid, name, path) => { root.process-restart(pid, name, path); }
+                                        restart-only-blocked(name) => { root.process-restart-only-blocked(name); }
                                         toggle-efficiency-mode(pid, enable) => { root.process-toggle-efficiency-mode(pid, enable); }
                                         toggle-suspend(pid, susp) => { root.process-toggle-suspend(pid, susp); }
                                         set-priority(pid, p) => { root.process-set-priority(pid, p); }

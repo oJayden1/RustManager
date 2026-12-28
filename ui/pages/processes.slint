@@ -18,6 +18,8 @@ export struct ProcessRowData {
     cpu-high: bool,
     group-count: int,
     is-critical: bool,
+    is-restart-only: bool,
+    can-restart: bool,
     is-group-child: bool,
     is-expanded: bool,
 }
@@ -79,6 +81,8 @@ export component ProcessesPage inherits Rectangle {
     in-out property <int> selected-group-count: 1;
     in-out property <bool> selected-is-expanded: false;
     in-out property <bool> selected-critical: false;
+    in-out property <bool> selected-restart-only: false;
+    in-out property <bool> selected-can-restart: false;
     in-out property <int> selected-priority: -1; // -1=Unknown, 0=Low..4=High
     in property <string> status-message: "";
     in property <bool> status-is-error: false;
@@ -137,7 +141,8 @@ export component ProcessesPage inherits Rectangle {
     callback end-task(int);
     callback end-task-tree(int);
     callback end-group(string);
-    callback restart-task(int, string);
+    callback restart-task(int, string, string); // (pid (-1 for grouped), name, exe-path)
+    callback restart-only-blocked(string);
     callback toggle-efficiency-mode(int, bool);
     callback toggle-suspend(int, bool);
     callback set-priority(int, int); // 0=Low..4=High
@@ -162,11 +167,18 @@ export component ProcessesPage inherits Rectangle {
         root.selected-group-count = row.group-count;
         root.selected-is-expanded = row.is-expanded;
         root.selected-critical = row.is-critical;
+        root.selected-restart-only = row.is-restart-only;
+        root.selected-can-restart = row.can-restart;
         root.confirm-mode = 0;
     }
 
     function request-end-task() {
         if root.selected-pid <= 0 {
+            return;
+        }
+        if root.selected-restart-only {
+            root.confirm-mode = 0;
+            root.restart-only-blocked(root.selected-name);
             return;
         }
         if root.selected-group-count > 1 {
@@ -187,6 +199,11 @@ export component ProcessesPage inherits Rectangle {
         if root.selected-name == "" {
             return;
         }
+        if root.selected-restart-only {
+            root.confirm-mode = 0;
+            root.restart-only-blocked(root.selected-name);
+            return;
+        }
         root.confirm-mode = 4;
         root.confirm-pid = root.selected-pid;
         root.confirm-name = root.selected-name;
@@ -195,6 +212,11 @@ export component ProcessesPage inherits Rectangle {
 
     function request-end-tree() {
         if root.selected-pid <= 0 {
+            return;
+        }
+        if root.selected-restart-only {
+            root.confirm-mode = 0;
+            root.restart-only-blocked(root.selected-name);
             return;
         }
         root.confirm-mode = 2;
@@ -455,7 +477,7 @@ export component ProcessesPage inherits Rectangle {
                 }
             }
 
-            // End task
+            // End task (or Restart for Windows Explorer)
             Rectangle {
                 width: 78px;
                 height: 32px;
@@ -467,7 +489,7 @@ export component ProcessesPage inherits Rectangle {
                 y: (parent.height - self.height) / 2;
 
                 Text {
-                    text: "End task";
+                    text: root.selected-restart-only ? "Restart" : "End task";
                     font-family: Theme.font-ui;
                     font-size: 12px;
                     font-weight: 600;
@@ -479,7 +501,17 @@ export component ProcessesPage inherits Rectangle {
                 end-touch := TouchArea {
                     enabled: root.selected-pid > 0;
                     mouse-cursor: pointer;
-                    clicked => { root.request-end-task(); }
+                    clicked => {
+                        if root.selected-restart-only {
+                            root.restart-task(
+                                root.selected-group-count > 1 ? -1 : root.selected-pid,
+                                root.selected-name,
+                                root.selected-path
+                            );
+                        } else {
+                            root.request-end-task();
+                        }
+                    }
                 }
             }
         }
@@ -1189,7 +1221,14 @@ export component ProcessesPage inherits Rectangle {
                     root.toggle-group-expand(root.selected-name);
                 }
             }
-            if root.selected-group-count > 1 : ContextMenuItem {
+            if root.selected-group-count > 1 && root.selected-restart-only : ContextMenuItem {
+                label: "Restart Windows Explorer";
+                clicked => {
+                    root.ctx-open = false;
+                    root.restart-task(-1, root.selected-name, root.selected-path);
+                }
+            }
+            if root.selected-group-count > 1 && !root.selected-restart-only : ContextMenuItem {
                 label: "End all tasks (" + root.selected-group-count + ")";
                 danger: true;
                 clicked => {
@@ -1199,7 +1238,7 @@ export component ProcessesPage inherits Rectangle {
             }
 
             // Single-process menu (flat rows and expanded group children)
-            if root.selected-group-count <= 1 : ContextMenuItem {
+            if root.selected-group-count <= 1 && !root.selected-restart-only : ContextMenuItem {
                 label: "End task";
                 danger: true;
                 clicked => {
@@ -1207,7 +1246,7 @@ export component ProcessesPage inherits Rectangle {
                     root.request-end-task();
                 }
             }
-            if root.selected-group-count <= 1 : ContextMenuItem {
+            if root.selected-group-count <= 1 && !root.selected-restart-only : ContextMenuItem {
                 label: "End process tree";
                 danger: true;
                 clicked => {
@@ -1216,11 +1255,11 @@ export component ProcessesPage inherits Rectangle {
                 }
             }
             if root.selected-group-count <= 1 : ContextMenuItem {
-                label: "Restart process";
-                enabled: root.selected-path != "";
+                label: root.selected-restart-only ? "Restart Windows Explorer" : "Restart process";
+                enabled: root.selected-can-restart;
                 clicked => {
                     root.ctx-open = false;
-                    root.restart-task(root.selected-pid, root.selected-path);
+                    root.restart-task(root.selected-pid, root.selected-name, root.selected-path);
                 }
             }
             if root.selected-group-count <= 1 : ContextMenuItem {

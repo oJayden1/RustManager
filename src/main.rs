@@ -783,6 +783,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 let (icon, has_icon) =
                                     resolve_ui_icon(&p.icon_key, p.icon.as_deref());
                                 let is_critical = processes::is_critical_process(p.pid, &p.name);
+                                let is_restart_only = processes::is_restart_only_process(&p.name);
+                                let can_restart =
+                                    processes::is_restart_supported(p.pid, &p.name, &p.exe_path);
                                 ProcessRowData {
                                     pid: p.pid as i32,
                                     name: p.name.into(),
@@ -803,6 +806,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     cpu_high: p.cpu_pct >= 5.0,
                                     group_count: p.group_count as i32,
                                     is_critical,
+                                    is_restart_only,
+                                    can_restart,
                                     is_group_child: p.is_group_child,
                                     is_expanded: p.is_expanded,
                                 }
@@ -1549,18 +1554,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let weak = ui.as_weak();
+        ui.on_process_restart_only_blocked(move |_name| {
+            if let Some(ui) = weak.upgrade() {
+                set_process_status(
+                    &ui,
+                    "Windows Explorer cannot be ended. Click Restart to restart it.",
+                    false,
+                );
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
         let worker_c = Arc::clone(&worker);
-        ui.on_process_restart(move |pid, path| {
+        ui.on_process_restart(move |pid, name, path| {
+            let name_s = name.to_string();
             let path_s = path.to_string();
+            let target_pid = if pid > 0 { pid as u32 } else { 0 };
             let weak_in = weak.clone();
             let worker_in = Arc::clone(&worker_c);
             std::thread::spawn(move || {
-                let res = processes::restart_process(pid as u32, &path_s);
+                let res = processes::restart_process(target_pid, &name_s, &path_s);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = weak_in.upgrade() {
                         match res {
-                            Ok(()) => {
-                                set_process_status(&ui, format!("Restarted PID {pid}."), false);
+                            Ok(msg) => {
+                                set_process_status(&ui, msg, false);
                                 worker_in.send(WorkerCommand::RefreshOnce);
                             }
                             Err(msg) => {
