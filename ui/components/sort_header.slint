@@ -2,50 +2,79 @@ import { Theme } from "../theme.slint";
 
 /// Shared 3-state sortable table column header with crisp vector up/down chevrons.
 /// `sort-dir`: 0 = Normal/Default (no arrow), 1 = Ascending (up), 2 = Descending (down).
+/// Set `show-stat-row: true` for two-line Windows 11 Task Manager-style metric headers.
 export component SortHeader inherits Rectangle {
     in property <string> label;
     in property <int> sort-dir: 0;
     in property <TextHorizontalAlignment> align: left;
+    in property <bool> show-stat-row: false;
+    in property <string> stat-text: "";
+    in property <int> stat-level: 0; // 0=normal, 1=warn (>=80%), 2=bad (>=90%)
     callback clicked();
 
-    height: 30px;
+    height: root.show-stat-row ? 44px : 30px;
     background: touch.has-hover ? Theme.row-hover : transparent;
     border-radius: 4px;
 
-    HorizontalLayout {
+    VerticalLayout {
         padding-left: 6px;
         padding-right: 6px;
-        spacing: 5px;
-        alignment: root.align == TextHorizontalAlignment.right ? end : start;
+        padding-top: root.show-stat-row ? 3px : 0px;
+        padding-bottom: root.show-stat-row ? 3px : 0px;
+        spacing: 0px;
+        alignment: root.show-stat-row ? end : center;
 
-        Text {
-            text: root.label;
+        if root.show-stat-row && root.stat-text != "" : Text {
+            text: root.stat-text;
             font-family: Theme.font-ui;
-            font-size: 11px;
-            font-weight: root.sort-dir != 0 ? 600 : 500;
-            color: root.sort-dir != 0 ? Theme.accent : Theme.text-secondary;
+            font-size: 14px;
+            font-weight: 600;
+            horizontal-alignment: root.align;
             vertical-alignment: center;
+            color: root.stat-level == 2
+                ? Theme.status-bad
+                : root.stat-level == 1
+                    ? Theme.status-warn
+                    : root.sort-dir != 0
+                        ? Theme.accent
+                        : Theme.text-primary;
             overflow: elide;
         }
 
-        if root.sort-dir != 0 : Rectangle {
-            width: 9px;
-            height: 9px;
-            y: (parent.height - self.height) / 2;
-            background: transparent;
+        HorizontalLayout {
+            height: root.show-stat-row ? 17px : 30px;
+            spacing: 5px;
+            alignment: root.align == TextHorizontalAlignment.right ? end : start;
 
-            Path {
-                width: 100%;
-                height: 100%;
-                viewbox-x: 0;
-                viewbox-y: 0;
-                viewbox-width: 9;
-                viewbox-height: 9;
-                commands: root.sort-dir == 1
-                    ? "M 1.2 6.0 L 4.5 2.6 L 7.8 6.0"
-                    : "M 1.2 2.8 L 4.5 6.2 L 7.8 2.8";
-                stroke: Theme.accent;
-                stroke-width: 1.5px;
+            Text {
+                text: root.label;
+                font-family: Theme.font-ui;
+                font-size: 11px;
+                font-weight: root.sort-dir != 0 ? 600 : 500;
+                color: root.sort-dir != 0 ? Theme.accent : Theme.text-secondary;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if root.sort-dir != 0 : Rectangle {
+                width: 9px;
+                height: 9px;
+                y: (parent.height - self.height) / 2;
+                background: transparent;
+
+                Path {
+                    width: 100%;
+                    height: 100%;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 9;
+                    viewbox-height: 9;
+                    commands: root.sort-dir == 1
+                        ? "M 1.2 6.0 L 4.5 2.6 L 7.8 6.0"
+                        : "M 1.2 2.8 L 4.5 6.2 L 7.8 2.8";
+                    stroke: Theme.accent;
+                    stroke-width: 1.5px;
+                }
             }
         }
     }

@@ -266,7 +266,22 @@ fn format_opt_mhz(m: Option<u32>) -> String {
 }
 
 fn apply_summary_bar(ui: &AppWindow, s: &StatusBarSummary) {
-    ui.set_bar_cpu(format!("{:.0}%", s.cpu_pct).into());
+    let pct_level = |pct: f32| -> i32 {
+        if pct >= 90.0 {
+            2
+        } else if pct >= 80.0 {
+            1
+        } else {
+            0
+        }
+    };
+    let cpu_pct = s.cpu_pct.clamp(0.0, 100.0);
+    let mem_pct = s.mem_util_pct.clamp(0.0, 100.0);
+    let disk_pct = s.disk_active_pct.clamp(0.0, 100.0);
+    let gpu_pct = s.gpu_pct.clamp(0.0, 100.0);
+
+    ui.set_bar_cpu(format!("{:.0}%", cpu_pct).into());
+    ui.set_bar_cpu_level(pct_level(cpu_pct));
     ui.set_bar_cpu_temp(format_opt_temp(s.cpu_temp_c).into());
     ui.set_bar_cpu_temp_level(temp_severity(s.cpu_temp_c, 75.0, 88.0));
     if s.mem_total_bytes > 0 {
@@ -278,8 +293,13 @@ fn apply_summary_bar(ui: &AppWindow, s: &StatusBarSummary) {
             )
             .into(),
         );
+        ui.set_bar_mem_pct(format!("{:.0}%", mem_pct).into());
+        ui.set_bar_mem_level(pct_level(mem_pct));
     }
-    ui.set_bar_gpu(format!("{:.0}%", s.gpu_pct).into());
+    ui.set_bar_disk_pct(format!("{:.0}%", disk_pct).into());
+    ui.set_bar_disk_level(pct_level(disk_pct));
+    ui.set_bar_gpu(format!("{:.0}%", gpu_pct).into());
+    ui.set_bar_gpu_level(pct_level(gpu_pct));
     ui.set_bar_gpu_temp(format_opt_temp(s.gpu_temp_c).into());
     ui.set_bar_gpu_temp_level(temp_severity(s.gpu_temp_c, 75.0, 88.0));
 }

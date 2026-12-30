@@ -30,10 +30,16 @@ export component AppWindow inherits Window {
 
     // Slim bottom status bar
     in property <string> bar-cpu: "—";
+    in property <int> bar-cpu-level: 0;
     in property <string> bar-cpu-temp: "—";
     in property <int> bar-cpu-temp-level: 0;
     in property <string> bar-ram: "—";
+    in property <string> bar-mem-pct: "—";
+    in property <int> bar-mem-level: 0;
+    in property <string> bar-disk-pct: "—";
+    in property <int> bar-disk-level: 0;
     in property <string> bar-gpu: "—";
+    in property <int> bar-gpu-level: 0;
     in property <string> bar-gpu-temp: "—";
     in property <int> bar-gpu-temp-level: 0;
 
@@ -365,6 +371,14 @@ export component AppWindow inherits Window {
                                         visible: root.active-tab == 0;
                                         rows: root.process-rows;
                                         total-count: root.process-total-count;
+                                        total-cpu-text: root.bar-cpu;
+                                        total-cpu-level: root.bar-cpu-level;
+                                        total-mem-text: root.bar-mem-pct;
+                                        total-mem-level: root.bar-mem-level;
+                                        total-disk-text: root.bar-disk-pct;
+                                        total-disk-level: root.bar-disk-level;
+                                        total-gpu-text: root.bar-gpu;
+                                        total-gpu-level: root.bar-gpu-level;
                                         group-by-app <=> root.process-grouped;
                                         picking-window: root.process-picking-window;
                                         affinity-open <=> root.process-affinity-open;

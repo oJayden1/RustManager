@@ -39,6 +39,8 @@ pub struct StatusBarSummary {
     pub cpu_temp_c: Option<f32>,
     pub mem_used_bytes: u64,
     pub mem_total_bytes: u64,
+    pub mem_util_pct: f32,
+    pub disk_active_pct: f32,
     pub gpu_pct: f32,
     pub gpu_temp_c: Option<f32>,
 }
@@ -58,6 +60,8 @@ fn summary_from_perf(perf: &PerfSnapshot) -> StatusBarSummary {
         cpu_temp_c: perf.cpu_temp_c,
         mem_used_bytes: perf.mem_used_bytes,
         mem_total_bytes: perf.mem_total_bytes,
+        mem_util_pct: perf.mem_util_pct,
+        disk_active_pct: perf.disk_active_pct,
         gpu_pct: gpu.util_pct,
         gpu_temp_c: gpu.temp_c,
     }

@@ -73,6 +73,14 @@ component ContextMenuItem inherits Rectangle {
 export component ProcessesPage inherits Rectangle {
     in property <[ProcessRowData]> rows;
     in property <int> total-count: 0;
+    in property <string> total-cpu-text: "—";
+    in property <int> total-cpu-level: 0;
+    in property <string> total-mem-text: "—";
+    in property <int> total-mem-level: 0;
+    in property <string> total-disk-text: "—";
+    in property <int> total-disk-level: 0;
+    in property <string> total-gpu-text: "—";
+    in property <int> total-gpu-level: 0;
     in-out property <int> selected-pid: -1;
     in-out property <string> selected-name: "";
     in-out property <string> selected-path: "";
@@ -854,7 +862,7 @@ export component ProcessesPage inherits Rectangle {
 
             VerticalLayout {
                 HorizontalLayout {
-                    height: 30px;
+                    height: 44px;
                     padding-left: 6px;
                     padding-right: 14px;
                     spacing: 2px;
@@ -862,6 +870,7 @@ export component ProcessesPage inherits Rectangle {
                     SortHeader {
                         horizontal-stretch: 1;
                         label: "Name (" + root.total-count + ")";
+                        show-stat-row: true;
                         sort-dir: root.sort-column == 0 ? root.sort-dir : 0;
                         clicked => { root.cycle-sort(0, false); }
                     }
@@ -870,6 +879,7 @@ export component ProcessesPage inherits Rectangle {
                         width: 60px;
                         label: "PID";
                         align: right;
+                        show-stat-row: true;
                         sort-dir: root.sort-column == 1 ? root.sort-dir : 0;
                         clicked => { root.cycle-sort(1, false); }
                     }
@@ -878,6 +888,7 @@ export component ProcessesPage inherits Rectangle {
                         width: 96px;
                         label: "Status";
                         align: left;
+                        show-stat-row: true;
                         sort-dir: root.sort-column == 2 ? root.sort-dir : 0;
                         clicked => { root.cycle-sort(2, false); }
                     }
@@ -886,6 +897,9 @@ export component ProcessesPage inherits Rectangle {
                         width: 64px;
                         label: "CPU";
                         align: right;
+                        show-stat-row: true;
+                        stat-text: root.total-cpu-text;
+                        stat-level: root.total-cpu-level;
                         sort-dir: root.sort-column == 3 ? root.sort-dir : 0;
                         clicked => { root.cycle-sort(3, true); }
                     }
@@ -894,6 +908,9 @@ export component ProcessesPage inherits Rectangle {
                         width: 84px;
                         label: "Memory";
                         align: right;
+                        show-stat-row: true;
+                        stat-text: root.total-mem-text;
+                        stat-level: root.total-mem-level;
                         sort-dir: root.sort-column == 4 ? root.sort-dir : 0;
                         clicked => { root.cycle-sort(4, true); }
                     }
@@ -902,6 +919,9 @@ export component ProcessesPage inherits Rectangle {
                         width: 80px;
                         label: "Disk";
                         align: right;
+                        show-stat-row: true;
+                        stat-text: root.total-disk-text;
+                        stat-level: root.total-disk-level;
                         sort-dir: root.sort-column == 5 ? root.sort-dir : 0;
                         clicked => { root.cycle-sort(5, true); }
                     }
@@ -910,6 +930,9 @@ export component ProcessesPage inherits Rectangle {
                         width: 60px;
                         label: "GPU";
                         align: right;
+                        show-stat-row: true;
+                        stat-text: root.total-gpu-text;
+                        stat-level: root.total-gpu-level;
                         sort-dir: root.sort-column == 6 ? root.sort-dir : 0;
                         clicked => { root.cycle-sort(6, true); }
                     }
